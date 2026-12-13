@@ -26,6 +26,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -626,6 +627,34 @@ def cmd_register(private_key):
 
 # ─── Command: send ────────────────────────────────────────────────────────────
 
+def _signed_payload(private_key, recipient_pub_der: bytes, recipient_secret: bytes, enc: dict,
+                    ttl_seconds: int) -> dict:
+    """The signed /publish body for an already encrypted message, addressed
+    with today's inbox id of the recipient."""
+    now = datetime.now(timezone.utc)
+    payload = {
+        "version":       "1",
+        "sender_pubkey": pubkey_to_b64(private_key.public_key()),
+        "recipient_id":  inbox_recipient_id(inbox_day_key(recipient_secret, day_bucket(now)), recipient_pub_der),
+        "encrypted_key": enc["encrypted_key"],
+        "nonce":         enc["nonce"],
+        "ciphertext":    enc["ciphertext"],
+        "timestamp":     now.isoformat(),
+        "expires_at":    (now + timedelta(seconds=ttl_seconds)).isoformat(),
+    }
+    payload["signature"] = sign_payload(payload, private_key)
+    return payload
+
+
+def build_message_payload(private_key, recipient_address: str, message: str,
+                          ttl_seconds: int = DEFAULT_TTL_SECONDS) -> dict:
+    """Encrypt `message` for `recipient_address` and sign it. Raises
+    ValueError for a bad address or an oversized message."""
+    recipient_pub_der, recipient_secret = parse_address(recipient_address)
+    enc = encrypt_message(message, serialization.load_der_public_key(recipient_pub_der))
+    return _signed_payload(private_key, recipient_pub_der, recipient_secret, enc, ttl_seconds)
+
+
 def cmd_send(private_key, relay_url: str, recipient_address: str, message: str, ttl_seconds: int = DEFAULT_TTL_SECONDS):
     """Encrypt the message for the recipient, sign it, and POST to the relay."""
     print(f"\n{BOLD}{CYAN}  AetherNode — Sending Message{RESET}")
@@ -651,19 +680,7 @@ def cmd_send(private_key, relay_url: str, recipient_address: str, message: str, 
 
     # Step 2: Build and sign payload
     print(f"  {DIM}[2/3] Signing     (RSA-PSS + SHA-256)...{RESET}", end=" ", flush=True)
-    sender_b64 = pubkey_to_b64(private_key.public_key())
-    now = datetime.now(timezone.utc)
-    payload = {
-        "version":       "1",
-        "sender_pubkey": sender_b64,
-        "recipient_id":  inbox_recipient_id(inbox_day_key(recipient_secret, day_bucket(now)), recipient_pub_der),
-        "encrypted_key": enc["encrypted_key"],
-        "nonce":         enc["nonce"],
-        "ciphertext":    enc["ciphertext"],
-        "timestamp":     now.isoformat(),
-        "expires_at":    (now + timedelta(seconds=ttl_seconds)).isoformat(),
-    }
-    payload["signature"] = sign_payload(payload, private_key)
+    payload = _signed_payload(private_key, recipient_pub_der, recipient_secret, enc, ttl_seconds)
     print(f"{GREEN}done{RESET}")
 
     # Step 3: Broadcast to relay
@@ -710,6 +727,18 @@ def _relay_accepts_tomorrow(health: dict, max_ttl_seconds: int) -> bool:
     return isinstance(cap, int) and not isinstance(cap, bool) and cap >= needed
 
 
+def _fetch_inbox(private_key, relay_url: str):
+    """(messages, {recipient_id: day_key}) for this identity on the relay.
+    Raises ConnectionError if the relay cannot be reached."""
+    my_pubkey_der = base64.b64decode(pubkey_to_b64(private_key.public_key()))
+    health = _http_get(f"{relay_url}/health")
+    max_ttl_seconds = health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK)
+    candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds,
+                                  include_tomorrow=_relay_accepts_tomorrow(health, max_ttl_seconds))
+    result = _http_post(f"{relay_url}/fetch", {"ids": list(candidates)})
+    return result.get("messages", []), candidates
+
+
 def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
     """Fetch messages from the relay, verify signatures, and decrypt."""
     print(f"\n{BOLD}{CYAN}  AetherNode — Inbox{RESET}")
@@ -720,26 +749,12 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
               f"relay and its trusted peers for every message deleted this run — see README "
               f"§ Data Retention.{RESET}")
 
-    my_pubkey_b64 = pubkey_to_b64(private_key.public_key())
-    my_pubkey_der = base64.b64decode(my_pubkey_b64)
-
     try:
-        health = _http_get(f"{relay_url}/health")
+        messages, candidates = _fetch_inbox(private_key, relay_url)
     except ConnectionError as exc:
         print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
-    max_ttl_seconds = health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK)
-
-    candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds,
-                                  include_tomorrow=_relay_accepts_tomorrow(health, max_ttl_seconds))
-
-    try:
-        result = _http_post(f"{relay_url}/fetch", {"ids": list(candidates)})
-    except ConnectionError as exc:
-        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
-        sys.exit(1)
-
-    messages = result.get("messages", [])
+    names = _contact_names_by_pubkey()
 
     if not messages:
         print(f"\n  {DIM}No messages found for this identity.{RESET}\n")
@@ -749,7 +764,8 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
 
     for idx, msg in enumerate(messages, 1):
         ts           = msg.get("timestamp", "unknown time")
-        sender_short = msg.get("sender_pubkey", "")[:24] + "..."
+        sender_pubkey = msg.get("sender_pubkey", "")
+        sender_short = names.get(sender_pubkey) or f"unknown ({str(sender_pubkey)[:24]}...)"
 
         print(f"  {BOLD}Message {idx}{RESET}")
         print(f"  {DIM}From : {_safe_display(sender_short)}{RESET}")
@@ -794,6 +810,259 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
         print(f"  {'─' * 50}")
 
     print()
+
+
+# ─── Contacts, default relay and chat ─────────────────────────────────────────
+# Saving a contact's address once lets a person write by name. contacts.json
+# holds other people's inbox secrets, so it is written owner-only like the
+# key. Nothing of a conversation is stored on disk.
+
+_CONTACT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+_CONTACT_NAME_RULE = "Contact name must be 1 to 32 characters: letters, digits, '_', '-' or '.'"
+DEFAULT_POLL_SECONDS = 15
+
+
+def _contacts_file() -> Path:
+    return _KEY_DIR / "contacts.json"
+
+
+def _config_file() -> Path:
+    return _KEY_DIR / "config.json"
+
+
+def _read_json_file(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path.name} is unreadable: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name} is unreadable: not a JSON object")
+    return data
+
+
+def _write_json_file(path: Path, data: dict) -> None:
+    _KEY_DIR.mkdir(parents=True, exist_ok=True)
+    write_private_file(path, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode())
+
+
+def load_contacts() -> dict:
+    """{name: address} of saved contacts; entries that no longer parse are skipped."""
+    contacts = _read_json_file(_contacts_file()).get("contacts", {})
+    if not isinstance(contacts, dict):
+        return {}
+    valid = {}
+    for name, address in contacts.items():
+        if isinstance(name, str) and _CONTACT_NAME_RE.match(name) and isinstance(address, str):
+            try:
+                parse_address(address)
+            except ValueError:
+                continue
+            valid[name] = address
+    return valid
+
+
+def address_fingerprint(address: str) -> str:
+    """Short public-key fingerprint, to compare with the contact in person."""
+    pub_der, _ = parse_address(address)
+    digest = hashlib.sha256(pub_der).hexdigest()[:16]
+    return " ".join(digest[i:i + 4] for i in range(0, 16, 4))
+
+
+def _contact_names_by_pubkey() -> dict:
+    """{sender_pubkey base64: contact name}, as relays carry sender_pubkey."""
+    try:
+        contacts = load_contacts()
+    except ValueError:
+        return {}
+    return {base64.b64encode(parse_address(a)[0]).decode(): n for n, a in contacts.items()}
+
+
+def cmd_add(private_key, name: str, address: str, replace: bool = False):
+    """Save a contact's address under a name."""
+    if not isinstance(name, str) or not _CONTACT_NAME_RE.match(name):
+        print(f"\n  {RED}✗ {_CONTACT_NAME_RULE}{RESET}\n")
+        sys.exit(1)
+    try:
+        parse_address(address)
+    except ValueError as exc:
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
+        sys.exit(1)
+    if address == my_address(private_key):
+        print(f"\n  {RED}✗ That is your own address{RESET}\n")
+        sys.exit(1)
+    try:
+        data = _read_json_file(_contacts_file())
+    except ValueError as exc:
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
+        sys.exit(1)
+    contacts = data.get("contacts") if isinstance(data.get("contacts"), dict) else {}
+    if name in contacts and not replace:
+        print(f"\n  {RED}✗ A contact named '{name}' already exists (use --replace to change it){RESET}\n")
+        sys.exit(1)
+    contacts[name] = address
+    _write_json_file(_contacts_file(), {"version": 1, "contacts": contacts})
+    print(f"\n  {GREEN}✓ Contact '{name}' saved{RESET}  {DIM}fingerprint {address_fingerprint(address)}{RESET}")
+    print(f"  {DIM}Compare this fingerprint with {name} in person. Then: python client.py chat {name}{RESET}\n")
+
+
+def cmd_contacts(private_key):
+    """List saved contacts with their fingerprints (never their addresses)."""
+    try:
+        contacts = load_contacts()
+    except ValueError as exc:
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
+        sys.exit(1)
+    print(f"\n{BOLD}{CYAN}  AetherNode — Contacts{RESET}")
+    print(f"  {'─' * 50}")
+    if not contacts:
+        print(f"  {DIM}No contacts yet. Add one with: python client.py add <name> <address>{RESET}\n")
+        return
+    for name in sorted(contacts):
+        print(f"  {BOLD}{name:<32}{RESET} {DIM}{address_fingerprint(contacts[name])}{RESET}")
+    print()
+
+
+def cmd_set_relay(raw: str):
+    """Save the default relay used by chat."""
+    try:
+        relay_url = normalize_relay_url(raw)
+    except ValueError as exc:
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
+        sys.exit(1)
+    try:
+        config = _read_json_file(_config_file())
+    except ValueError:
+        config = {}
+    config["relay"] = relay_url
+    _write_json_file(_config_file(), config)
+    print(f"\n  {GREEN}✓ Default relay saved{RESET}  {DIM}{relay_url}{RESET}\n")
+
+
+def _saved_relay():
+    try:
+        raw = _read_json_file(_config_file()).get("relay")
+        return normalize_relay_url(raw) if isinstance(raw, str) else None
+    except ValueError:
+        return None
+
+
+class _ChatSession:
+    """Shows new verified messages from one contact; others are announced."""
+
+    def __init__(self, private_key, relay_url: str, name: str, address: str):
+        self.private_key = private_key
+        self.relay_url = relay_url
+        self.name = name
+        self.contact_pubkey_b64 = base64.b64encode(parse_address(address)[0]).decode()
+        self.address = address
+        self.seen = set()
+        self.lock = threading.Lock()
+
+    def say(self, line: str) -> None:
+        with self.lock:
+            print(line, flush=True)
+
+    def refresh(self) -> None:
+        try:
+            messages, _ = _fetch_inbox(self.private_key, self.relay_url)
+        except ConnectionError as exc:
+            self.say(f"  {RED}✗ {_safe_display(exc)}{RESET}")
+            return
+        names = _contact_names_by_pubkey()
+        others = {}
+        with self.lock:
+            fresh = []
+            for msg in messages if isinstance(messages, list) else []:
+                sig = msg.get("signature") if isinstance(msg, dict) else None
+                if not isinstance(sig, str) or sig in self.seen:
+                    continue
+                self.seen.add(sig)
+                fresh.append(msg)
+        for msg in fresh:
+            try:
+                if not verify_payload_signature(msg):
+                    continue
+                sender = msg.get("sender_pubkey")
+                if sender != self.contact_pubkey_b64:
+                    who = names.get(sender, "")
+                    others[who] = others.get(who, 0) + 1
+                    continue
+                text = decrypt_message(msg, self.private_key)
+            except Exception:
+                continue
+            self.say(f"  {CYAN}{self.name} >{RESET} {_safe_display(text, multiline=True)}")
+        for who, count in sorted(others.items()):
+            label = who if who else "an unknown sender"
+            hint = f"python client.py chat {who}" if who else "python client.py fetch"
+            self.say(f"  {YELLOW}~ {count} new message{'s' if count > 1 else ''} from {label}{RESET}"
+                     f"  {DIM}({hint}){RESET}")
+
+    def send(self, text: str) -> None:
+        try:
+            payload = build_message_payload(self.private_key, self.address, text)
+            _http_post(f"{self.relay_url}/publish", payload)
+        except (ValueError, ConnectionError) as exc:
+            self.say(f"  {RED}✗ not sent: {_safe_display(exc)}{RESET}")
+            return
+        self.say(f"  {GREEN}me >{RESET} {_safe_display(text, multiline=True)}")
+
+
+def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds=None):
+    """Write to a saved contact by name and see their replies as they arrive.
+    Enter on an empty line refreshes; /q (or Ctrl+C, Ctrl+D) quits."""
+    try:
+        contacts = load_contacts()
+    except ValueError as exc:
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
+        sys.exit(1)
+    if name not in contacts:
+        shown = name if isinstance(name, str) and _CONTACT_NAME_RE.match(name) else "<name>"
+        print(f"\n  {RED}✗ No contact named '{shown}'. Add one with: python client.py add {shown} <address>{RESET}\n")
+        sys.exit(1)
+    if relay is not None:
+        relay_url = _require_onion_relay(relay)
+    else:
+        relay_url = _saved_relay()
+        if relay_url is None:
+            print(f"\n  {RED}✗ No relay configured. Run: python client.py relay <address.onion>{RESET}\n")
+            sys.exit(1)
+    if poll_seconds is None:
+        poll_seconds = max(5, _env_int("AETHER_POLL_SECONDS", DEFAULT_POLL_SECONDS))
+
+    print(f"\n{BOLD}{CYAN}  AetherNode — Chat with {name}{RESET}")
+    print(f"  {DIM}Type a message and press Enter. Empty line: refresh. /q: quit.{RESET}")
+    print(f"  {'─' * 50}")
+    session = _ChatSession(private_key, relay_url, name, contacts[name])
+    session.refresh()
+
+    stop = threading.Event()
+
+    def poll():
+        while not stop.wait(poll_seconds):
+            session.refresh()
+
+    poller = threading.Thread(target=poll, name="aether-chat-poll", daemon=True)
+    poller.start()
+    try:
+        while True:
+            try:
+                line = input_fn("")
+            except (EOFError, KeyboardInterrupt):
+                break
+            line = line.strip()
+            if line in ("/q", "/quit", "/exit"):
+                break
+            if line:
+                session.send(line)
+            session.refresh()
+    except KeyboardInterrupt:  # Ctrl+C while sending or refreshing
+        pass
+    finally:
+        stop.set()
+        poller.join(timeout=5)
+    print(f"  {DIM}Bye.{RESET}\n")
 
 
 # ─── Command: delete ──────────────────────────────────────────────────────────
@@ -869,6 +1138,11 @@ def main():
         description=f"{BOLD}AetherNode{RESET} — Zero-trust decentralized messaging",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
+everyday use (one-time setup, then chat by name):
+  python client.py relay http://<56charbase32>.onion
+  python client.py add bob <BOB_ADDRESS>
+  python client.py chat bob
+
 examples:
   python client.py register
   python client.py send http://<56charbase32>.onion <BOB_ADDRESS> "Hello, free world"
@@ -921,6 +1195,20 @@ examples:
     p_delete.add_argument("relay",           help="Relay .onion address (e.g. http://<56chars>.onion)")
     p_delete.add_argument("target_signature", help="The 'signature' field of the message to delete")
 
+    p_add = sub.add_parser("add", help="Save a contact's address under a name")
+    p_add.add_argument("name", help="Short name: letters, digits, '_', '-' or '.' (max 32)")
+    p_add.add_argument("address", help="The contact's AetherNode address (aether1:...), received in person")
+    p_add.add_argument("--replace", action="store_true", help="Replace an existing contact with this name")
+
+    sub.add_parser("contacts", help="List saved contacts and their fingerprints")
+
+    p_relay = sub.add_parser("relay", help="Save the default relay used by chat")
+    p_relay.add_argument("relay", help="Relay .onion address (e.g. http://<56chars>.onion)")
+
+    p_chat = sub.add_parser("chat", parents=[_socks_parent], help="Write to a saved contact and see replies")
+    p_chat.add_argument("name", help="Name of a saved contact")
+    p_chat.add_argument("--relay", default=None, help="Use this relay instead of the saved default")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -930,6 +1218,10 @@ examples:
     global SOCKS_HOST, SOCKS_PORT
     SOCKS_HOST = getattr(args, "socks_host", DEFAULT_SOCKS_HOST)
     SOCKS_PORT = getattr(args, "socks_port", DEFAULT_SOCKS_PORT)
+
+    if args.command == "relay":
+        cmd_set_relay(args.relay)
+        return
 
     # Bootstrap identity — generates keys on first launch, silent on subsequent runs
     private_key = load_or_generate_identity(args.key_passphrase_env)
@@ -942,6 +1234,12 @@ examples:
         cmd_fetch(private_key, _require_onion_relay(args.relay), args.delete_after_read)
     elif args.command == "delete":
         cmd_delete(private_key, _require_onion_relay(args.relay), args.target_signature)
+    elif args.command == "add":
+        cmd_add(private_key, args.name, args.address, args.replace)
+    elif args.command == "contacts":
+        cmd_contacts(private_key)
+    elif args.command == "chat":
+        cmd_chat(private_key, args.name, args.relay)
 
 
 if __name__ == "__main__":

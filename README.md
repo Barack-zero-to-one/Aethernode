@@ -111,6 +111,10 @@ On Windows, replace `AETHER_HOME=~/.aether_bob` with `set AETHER_HOME=%USERPROFI
 | `python client.py fetch <relay.onion>` | Fetch, verify, and decrypt your inbox (automatically queries every rotating identifier your address could have used within the relay's retention window; see Metadata-Hiding) |
 | `--delete-after-read` (on `fetch`) | Delete each message from the relay immediately after it is verified and decrypted |
 | `python client.py delete <relay.onion> <signature>` | Send a signed deletion request for one specific message |
+| `python client.py relay <relay.onion>` | Save the default relay used by `chat` |
+| `python client.py add <name> <address> [--replace]` | Save a contact's address under a name (stored owner-only, with your key) |
+| `python client.py contacts` | List saved contacts with a short fingerprint to compare in person |
+| `python client.py chat <name> [--relay <relay.onion>]` | Write to a saved contact and see verified replies as they arrive; empty line refreshes, `/q` quits. Nothing of the conversation is stored on disk |
 | `--socks-host` / `--socks-port` (on `send`/`fetch`/`delete`) | Tor SOCKS5 proxy to use (default `127.0.0.1:9050`, or `$AETHER_SOCKS_HOST`/`$AETHER_SOCKS_PORT`) |
 | `--key-passphrase-env ENV_VAR` (any `client.py` command) | Encrypt/decrypt your identity key at rest using a passphrase from the named environment variable, prompting interactively if unset (opt-in; see Hardening) |
 | `python relay.py --socket-path ./aether-relay.sock` | Start a relay node (persists to `aether.db`) |

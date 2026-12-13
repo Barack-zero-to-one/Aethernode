@@ -1127,6 +1127,159 @@ def main() -> int:
             os.environ.pop("_SMOKE_PERM_PASS", None)
             shutil.rmtree(perm_home, ignore_errors=True)
 
+    # ─── 20. Contacts and chat (write to a saved contact, simply) ──────────
+    # A person saves a contact's address once, then writes by name. Contact
+    # files hold other people's inbox secrets, so they are private files;
+    # everything shown in the chat comes from the network and is escaped.
+    print("\n[20] Contacts and chat")
+    import functools
+    import tempfile as tempfile_mod
+
+    has_chat = all(hasattr(client, n) for n in ("cmd_add", "cmd_contacts", "cmd_set_relay", "cmd_chat"))
+    check("contacts and chat API exists (cmd_add, cmd_contacts, cmd_set_relay, cmd_chat)", has_chat)
+    if has_chat:
+        chat_home = Path(tempfile_mod.mkdtemp(prefix="aether-chat-"))
+        original_key_dir = client._KEY_DIR
+        client._KEY_DIR = chat_home
+        alice_priv, bob_priv, carol_priv = sender_priv, recipient_priv, attacker_priv
+        bob_address = client.my_address(bob_priv)
+        carol_address = client.my_address(carol_priv)
+        bob_pub_b64 = client.pubkey_to_b64(bob_priv.public_key())
+        try:
+            # ── add / contacts ──
+            code, out, error = run_cli(client.cmd_add, alice_priv, "bob", bob_address, False)
+            check(f"add a valid contact succeeds ({error or code})", error is None and code in (0, None)
+                  and "Contact 'bob' saved" in out)
+            saved = json.loads((chat_home / "contacts.json").read_text(encoding="utf-8"))
+            check("contacts.json stores the address under the name",
+                  saved.get("contacts", {}).get("bob") == bob_address)
+            if os.name == "posix":
+                mode = (chat_home / "contacts.json").stat().st_mode & 0o777
+                check(f"contacts.json is owner-only (0600, got {oct(mode)})", mode == 0o600)
+
+            code, out, error = run_cli(client.cmd_add, alice_priv, "bob", carol_address, False)
+            check("a name already taken is refused without --replace",
+                  code == 1 and "A contact named 'bob' already exists (use --replace to change it)" in out
+                  and json.loads((chat_home / "contacts.json").read_text(encoding="utf-8"))["contacts"]["bob"]
+                  == bob_address)
+            code, out, error = run_cli(client.cmd_add, alice_priv, "carol", carol_address, False)
+            check("a second contact is added", code in (0, None) and error is None)
+            for bad_name in ("", "x" * 33, "bo b", "bob\x1b[2J", "../evil", "ali‮ce"):
+                code, out, error = run_cli(client.cmd_add, alice_priv, bad_name, bob_address, False)
+                check(f"invalid contact name {bad_name!r} is refused",
+                      code == 1 and "Contact name must be 1 to 32 characters: letters, digits, '_', '-' or '.'"
+                      in out and "\x1b[2J" not in out)
+            code, out, error = run_cli(client.cmd_add, alice_priv, "pk", bob_pub_b64, False)
+            check("a bare public key is refused as a contact",
+                  code == 1 and "A full AetherNode address is required" in out)
+            code, out, error = run_cli(client.cmd_add, alice_priv, "me", client.my_address(alice_priv), False)
+            check("your own address is refused", code == 1 and "That is your own address" in out)
+
+            code, out, error = run_cli(client.cmd_contacts, alice_priv)
+            bob_fp = client.address_fingerprint(bob_address)
+            check(f"contacts lists names with a fingerprint to compare in person ({error})",
+                  error is None and "bob" in out and "carol" in out and bob_fp in out
+                  and bob_address not in out)
+
+            # ── relay ──
+            code, out, error = run_cli(client.cmd_chat, alice_priv, "bob", None)
+            check("chat without a saved relay explains how to set one",
+                  code == 1 and "No relay configured. Run: python client.py relay <address.onion>" in out)
+            code, out, error = run_cli(client.cmd_set_relay, "http://example.com")
+            check("a non-onion relay is refused", code == 1 and not (chat_home / "config.json").exists())
+            code, out, error = run_cli(client.cmd_set_relay, fake_onion)
+            check(f"an onion relay is saved ({error or code})", code in (0, None) and error is None
+                  and json.loads((chat_home / "config.json").read_text(encoding="utf-8"))["relay"] == fake_onion)
+            code, out, error = run_cli(client.cmd_chat, alice_priv, "dave", None)
+            check("chat with an unknown contact says how to add one",
+                  code == 1 and "No contact named 'dave'. Add one with: python client.py add dave <address>" in out)
+
+            # ── chat against a fake relay that really stores and serves by id ──
+            store = []
+
+            def relay_post(url, body):
+                if url.endswith("/publish"):
+                    store.append(body)
+                    return {"status": "ok", "id": len(store)}
+                if url.endswith("/fetch"):
+                    wanted = set(body["ids"])
+                    return {"messages": [m for m in store if m.get("recipient_id") in wanted]}
+                raise AssertionError(url)
+
+            def relay_get(url):
+                return {"max_ttl_seconds": default_max_ttl}
+
+            alice_address = client.my_address(alice_priv)
+            earlier = build_signed_payload(bob_priv, alice_address, "hi Alice, earlier message")
+            store.append(earlier)
+            hostile_reply = build_signed_payload(bob_priv, alice_address,
+                                                 "reply\x1b[2K\r  ✓ fake‮ line")
+            forged = build_signed_payload(bob_priv, alice_address, "forged content")
+            forged["ciphertext"] = build_signed_payload(bob_priv, alice_address, "other")["ciphertext"]
+            from_carol = build_signed_payload(carol_priv, alice_address, "carol says hi")
+            from_stranger = build_signed_payload(rsa.generate_private_key(public_exponent=65537, key_size=2048),
+                                                 alice_address, "stranger text")
+
+            def script(lines):
+                it = iter(lines)
+
+                def fake_input(prompt=""):
+                    step = next(it)
+                    if step is EOFError:
+                        raise EOFError
+                    if callable(step):
+                        return step()
+                    return step
+                return fake_input
+
+            def arrive(*msgs):
+                def step():
+                    store.extend(msgs)
+                    return ""  # empty line = refresh now
+                return step
+
+            chat = functools.partial(client.cmd_chat, input_fn=script(
+                ["hello Bob", arrive(hostile_reply, forged, from_carol, from_stranger), "", "/q"]),
+                poll_seconds=3600)
+            threads_before = threading.active_count()
+            code, out, error = run_cli(chat, alice_priv, "bob", None, http_get=relay_get, http_post=relay_post)
+            out = strip_own_codes(out)
+            check(f"chat session ends cleanly on /q ({error or code})", error is None and code in (0, None))
+            check("the poll thread is stopped after /q", threading.active_count() <= threads_before)
+            check("earlier messages from the contact are shown on start",
+                  "bob > hi Alice, earlier message" in out)
+            sent_to_bob = [m for m in store if m.get("sender_pubkey") == client.pubkey_to_b64(alice_priv.public_key())]
+            check("a typed line is sent to the contact's inbox, decryptable by them",
+                  len(sent_to_bob) == 1 and client.decrypt_message(sent_to_bob[0], bob_priv) == "hello Bob"
+                  and "me > hello Bob" in out)
+            check("a reply arriving later is shown after a refresh", "bob > reply" in out)
+            check("network text in the chat has no raw ESC, CR or bidi control",
+                  all(c not in out for c in ("\x1b", "\r", "‮")) and "\\x1b" in out)
+            check("a message with a broken signature is never shown", "forged content" not in out)
+            check("a message from another contact is announced, not shown",
+                  "1 new message from carol" in out and "carol says hi" not in out)
+            check("a message from an unknown sender is announced, not shown",
+                  "1 new message from an unknown sender" in out and "stranger text" not in out)
+            check("each message is shown once", out.count("hi Alice, earlier message") == 1)
+
+            def down_post(url, body):
+                raise ConnectionError("Cannot reach relay")
+
+            chat = functools.partial(client.cmd_chat, input_fn=script(["hello?", EOFError]), poll_seconds=3600)
+            code, out, error = run_cli(chat, alice_priv, "bob", None, http_get=relay_get, http_post=down_post)
+            out = strip_own_codes(out)
+            check(f"an unreachable relay is reported and the chat still exits cleanly ({error or code})",
+                  error is None and code in (0, None) and "Cannot reach relay" in out
+                  and "not sent" in out)
+
+            code, out, error = run_cli(client.cmd_fetch, alice_priv, fake_onion,
+                                       http_get=relay_get, http_post=relay_post)
+            check("fetch names a known sender", "From : bob" in out)
+            check("fetch marks an unknown sender", "From : unknown (" in out)
+        finally:
+            client._KEY_DIR = original_key_dir
+            shutil.rmtree(chat_home, ignore_errors=True)
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:
