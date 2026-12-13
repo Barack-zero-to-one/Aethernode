@@ -600,6 +600,79 @@ def main() -> int:
     db.close()
     sync_db_path.unlink()
 
+    # ─── 13. expires_at stored in one canonical form ────────────────────────
+    # fromisoformat accepts basic ("20270102T120000Z"), ISO-week and
+    # space-separated spellings. The raw string used to be stored and then
+    # compared as TEXT against an extended-format "now", so a basic or week
+    # spelling sorted after every "now" of the same year: the message was
+    # served and never purged for up to a year instead of max_ttl.
+    print("\n[13] expires_at normalization (retention bound)")
+
+    exp = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
+    spellings = {
+        "basic": exp.strftime("%Y%m%dT%H%M%SZ"),
+        "ISO week": exp.strftime("%G-W%V-%uT%H:%M:%SZ"),
+        "space separator": exp.strftime("%Y-%m-%d %H:%M:%S+00:00"),
+        "Z suffix": exp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "+00:00 offset": exp.isoformat(),
+        "with microseconds": exp.replace(microsecond=250000).isoformat(),
+    }
+    canonical_exp = exp.isoformat(timespec="microseconds")
+
+    class _FrozenDatetime(datetime):
+        frozen = None
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.frozen
+
+    exp_db_path = REPO_ROOT / "_smoke_expires_test.db"
+    for label, spelled in spellings.items():
+        if exp_db_path.exists():
+            exp_db_path.unlink()
+        db = relay.init_db(str(exp_db_path))
+        lock = threading.Lock()
+        msg = build_signed_payload(sender_priv, recipient_pub_b64, f"expiry {label}")
+        msg["expires_at"] = spelled
+        msg["signature"] = client.sign_payload({k: v for k, v in msg.items() if k != "signature"}, sender_priv)
+        check(f"{label}: relay accepts the spelling as a valid expiry", relay._validate_publish_payload(msg) is None)
+        gossip.insert_message_and_maybe_gossip(db, lock, msg, msg["recipient_id"], now, None)
+
+        stored = db.execute("SELECT expires_at FROM messages WHERE signature = ?", (msg["signature"],)).fetchone()
+        expected = datetime.fromisoformat(spelled).astimezone(timezone.utc).isoformat(timespec="microseconds")
+        check(f"{label}: stored expires_at is canonical ({stored[0] if stored else None})",
+              stored is not None and stored[0] == expected)
+        check(f"{label}: the signed payload itself is untouched",
+              json.loads(db.execute("SELECT payload FROM messages").fetchone()[0])["expires_at"] == spelled)
+
+        real_exp = datetime.fromisoformat(spelled).astimezone(timezone.utc)
+        before = (real_exp - timedelta(seconds=1)).isoformat()
+        after = (real_exp + timedelta(seconds=1)).isoformat()
+        fetch_sql = "SELECT 1 FROM messages WHERE recipient_id IN (?) AND expires_at > ?"
+        check(f"{label}: /fetch query still serves it one second before expiry",
+              db.execute(fetch_sql, (msg["recipient_id"], before)).fetchone() is not None)
+        check(f"{label}: /fetch query no longer serves it one second after expiry",
+              db.execute(fetch_sql, (msg["recipient_id"], after)).fetchone() is None)
+
+        sweeper = relay._CleanupJob(db=db, db_lock=lock, max_ttl_seconds=default_max_ttl, interval_s=3600)
+        original_datetime = relay.datetime
+        try:
+            relay.datetime = _FrozenDatetime
+            _FrozenDatetime.frozen = real_exp - timedelta(seconds=1)
+            sweeper._run_once()
+            kept = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            _FrozenDatetime.frozen = real_exp + timedelta(seconds=1)
+            sweeper._run_once()
+            left = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        finally:
+            relay.datetime = original_datetime
+        check(f"{label}: cleanup sweep keeps it before expiry and purges it after",
+              kept == 1 and left == 0)
+        db.close()
+    exp_db_path.unlink()
+    check("canonical form used for comparison is extended ISO with microseconds",
+          canonical_exp.endswith(".000000+00:00"))
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:
