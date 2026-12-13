@@ -239,9 +239,9 @@ def main() -> int:
 
     sig_a = "sig-pending-match"
     db.execute(
-        "INSERT INTO deletion_requests (target_signature, requester_pubkey, requester_recipient_id, confirmed, requested_at) "
-        "VALUES (?, ?, ?, 0, ?)",
-        (sig_a, recipient_pub_b64, "", now),
+        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at) "
+        "VALUES (?, ?, ?)",
+        (sig_a, recipient_pub_b64, now),
     )
     db.commit()
     discard = gossip.resolve_deletion_request(db, lock, sig_a, recipient_id, default_max_ttl)
@@ -251,9 +251,9 @@ def main() -> int:
 
     sig_a2 = "sig-pending-match-yesterday"
     db.execute(
-        "INSERT INTO deletion_requests (target_signature, requester_pubkey, requester_recipient_id, confirmed, requested_at) "
-        "VALUES (?, ?, ?, 0, ?)",
-        (sig_a2, recipient_pub_b64, "", now),
+        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at) "
+        "VALUES (?, ?, ?)",
+        (sig_a2, recipient_pub_b64, now),
     )
     db.commit()
     discard = gossip.resolve_deletion_request(db, lock, sig_a2, id_yesterday, default_max_ttl)
@@ -261,14 +261,14 @@ def main() -> int:
 
     sig_b = "sig-pending-mismatch"
     db.execute(
-        "INSERT INTO deletion_requests (target_signature, requester_pubkey, requester_recipient_id, confirmed, requested_at) "
-        "VALUES (?, ?, ?, 0, ?)",
-        (sig_b, client.pubkey_to_b64(attacker_priv.public_key()), "", now),
+        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at) "
+        "VALUES (?, ?, ?)",
+        (sig_b, client.pubkey_to_b64(attacker_priv.public_key()), now),
     )
     db.commit()
     discard = gossip.resolve_deletion_request(db, lock, sig_b, recipient_id, default_max_ttl)
     check("pending request from a DIFFERENT pubkey (no day matches) -> proceed (False)", discard is False)
-    row = db.execute("SELECT 1 FROM deletion_requests WHERE target_signature=?", (sig_b,)).fetchone()
+    row = db.execute("SELECT 1 FROM pending_deletions WHERE target_signature=?", (sig_b,)).fetchone()
     check("...and the bogus pending row is cleaned up", row is None)
 
     sig_c = "sig-already-confirmed"
@@ -285,6 +285,7 @@ def main() -> int:
     check("no deletion_requests row -> proceed (False)", discard is False)
 
     db.execute("DELETE FROM deletion_requests")
+    db.execute("DELETE FROM pending_deletions")
     db.commit()
 
     # ─── 5. handle_delete_request authorization (day-search) ───────────────
@@ -300,19 +301,21 @@ def main() -> int:
     row = db.execute("SELECT 1 FROM messages WHERE signature=?", (msg["signature"],)).fetchone()
     check("...and the message is NOT deleted", row is not None)
     pending_row = db.execute(
-        "SELECT 1 FROM deletion_requests WHERE target_signature=?", (msg["signature"],)
+        "SELECT 1 FROM deletion_requests WHERE target_signature=? "
+        "UNION ALL SELECT 1 FROM pending_deletions WHERE target_signature=?",
+        (msg["signature"], msg["signature"])
     ).fetchone()
-    check("...and NO deletion_requests row was written for the wrong owner", pending_row is None)
+    check("...and NO deletion row (confirmed or pending) was written for the wrong owner", pending_row is None)
 
     unknown_delete = build_delete_payload(recipient_priv, "signature-that-does-not-exist-yet")
     resp, did_confirm = gossip.handle_delete_request(db, lock, unknown_delete, default_max_ttl)
     check("delete for not-yet-arrived signature -> pending, not confirmed", did_confirm is False)
     check("...response is delete_requested", resp == {"status": "delete_requested"})
     row = db.execute(
-        "SELECT confirmed FROM deletion_requests WHERE target_signature=?",
+        "SELECT 1 FROM pending_deletions WHERE target_signature=?",
         ("signature-that-does-not-exist-yet",)
     ).fetchone()
-    check("...and a PENDING (confirmed=0) row was recorded", row is not None and row[0] == 0)
+    check("...and a PENDING row was recorded", row is not None)
 
     right_delete = build_delete_payload(recipient_priv, msg["signature"])
     resp, did_confirm = gossip.handle_delete_request(db, lock, right_delete, default_max_ttl)
@@ -541,9 +544,9 @@ def main() -> int:
     check("/gossip/deletions query returns both confirmed tombstones", len(rows) == 2)
 
     db.execute(
-        "INSERT INTO deletion_requests (target_signature, requester_pubkey, requester_recipient_id, confirmed, requested_at) "
-        "VALUES (?, ?, ?, 0, ?)",
-        ("still-pending-signature", "x", "", now),
+        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at) "
+        "VALUES (?, ?, ?)",
+        ("still-pending-signature", "x", now),
     )
     db.commit()
     rows_after_pending = db.execute(
@@ -563,13 +566,13 @@ def main() -> int:
     # peer would never see it again.
     late_pending_sig = "late-pending-signature"
     db.execute(
-        "INSERT INTO deletion_requests (target_signature, requester_pubkey, requester_recipient_id, confirmed, requested_at) "
-        "VALUES (?, ?, ?, 0, ?)",
-        (late_pending_sig, recipient_pub_b64, "", now),
+        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at) "
+        "VALUES (?, ?, ?)",
+        (late_pending_sig, recipient_pub_b64, now),
     )
     db.commit()
     pending_id_before = db.execute(
-        "SELECT id FROM deletion_requests WHERE target_signature = ?", (late_pending_sig,)
+        "SELECT id FROM pending_deletions WHERE target_signature = ?", (late_pending_sig,)
     ).fetchone()[0]
 
     # Simulate OTHER, later-arriving confirmed deletions overtaking this
@@ -599,6 +602,122 @@ def main() -> int:
 
     db.close()
     sync_db_path.unlink()
+
+    # ─── 17. Pending deletions cannot be squatted ───────────────────────────
+    # A delete can outrun its message, so it is recorded as pending. With one
+    # pending slot per signature, whoever filed first (anyone who saw the
+    # signature) silently blocked the real recipient's request, and the
+    # message was later inserted anyway.
+    print("\n[17] Pending deletion squatting")
+
+    squat_db_path = REPO_ROOT / "_smoke_squat_test.db"
+
+    def fresh_db():
+        if squat_db_path.exists():
+            squat_db_path.unlink()
+        return relay.init_db(str(squat_db_path))
+
+    def table_exists(db, name):
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+    def pending_count(db, sig):
+        n = db.execute("SELECT COUNT(*) FROM deletion_requests WHERE target_signature=? AND confirmed=0",
+                       (sig,)).fetchone()[0]
+        if table_exists(db, "pending_deletions"):
+            n += db.execute("SELECT COUNT(*) FROM pending_deletions WHERE target_signature=?", (sig,)).fetchone()[0]
+        return n
+
+    def confirmed_requester(db, sig):
+        row = db.execute("SELECT requester_pubkey FROM deletion_requests WHERE target_signature=? AND confirmed=1",
+                         (sig,)).fetchone()
+        return row[0] if row else None
+
+    mallories = [rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in range(3)]
+    owner_b64 = client.pubkey_to_b64(recipient_priv.public_key())
+    orders = {
+        "squatter first, owner second": [mallories[0], recipient_priv],
+        "owner first, squatter second": [recipient_priv, mallories[0]],
+        "owner between several squatters": [mallories[0], mallories[1], recipient_priv, mallories[2]],
+    }
+    for label, requesters in orders.items():
+        db = fresh_db()
+        lock = threading.Lock()
+        m = build_signed_payload(sender_priv, recipient_pub_b64, f"squat target {label}")
+        answers = []
+        for priv in requesters:
+            resp, did_confirm = gossip.handle_delete_request(
+                db, lock, build_delete_payload(priv, m["signature"]), default_max_ttl)
+            answers.append((resp, did_confirm))
+        check(f"{label}: every request gets the same non-committal answer",
+              all(a == ({"status": "delete_requested"}, False) for a in answers))
+        discard = gossip.resolve_deletion_request(db, lock, m["signature"], m["recipient_id"], default_max_ttl)
+        check(f"{label}: the owner's deletion wins when the message arrives (discard)", discard is True)
+        check(f"{label}: the confirmed tombstone carries the owner's key",
+              confirmed_requester(db, m["signature"]) == owner_b64)
+        check(f"{label}: no pending request is left behind", pending_count(db, m["signature"]) == 0)
+        db.close()
+
+    db = fresh_db()
+    lock = threading.Lock()
+    m = build_signed_payload(sender_priv, recipient_pub_b64, "only squatters")
+    for priv in mallories:
+        gossip.handle_delete_request(db, lock, build_delete_payload(priv, m["signature"]), default_max_ttl)
+    check("squatters only: each non-owner request is recorded separately",
+          pending_count(db, m["signature"]) == len(mallories))
+    discard = gossip.resolve_deletion_request(db, lock, m["signature"], m["recipient_id"], default_max_ttl)
+    check("squatters only: the message proceeds (no discard)", discard is False)
+    check("squatters only: their pending requests are cleaned up", pending_count(db, m["signature"]) == 0)
+    check("squatters only: no tombstone was confirmed", confirmed_requester(db, m["signature"]) is None)
+
+    gossip.handle_delete_request(db, lock, build_delete_payload(recipient_priv, "sig-confirmed-later"), default_max_ttl)
+    with lock:
+        gossip._apply_confirmed_deletion(db, "sig-confirmed-later", owner_b64, recipient_id, now)
+        db.commit()
+    gossip.handle_delete_request(db, lock, build_delete_payload(mallories[0], "sig-confirmed-later"), default_max_ttl)
+    check("a request for an already-confirmed deletion adds no pending row",
+          pending_count(db, "sig-confirmed-later") == 0)
+    check("...and the confirmed tombstone is intact", confirmed_requester(db, "sig-confirmed-later") == owner_b64)
+
+    old_time = (datetime.now(timezone.utc) - timedelta(seconds=default_max_ttl + 3600)).isoformat()
+    gossip.handle_delete_request(db, lock, build_delete_payload(recipient_priv, "sig-stale-pending"), default_max_ttl)
+    for table in ("deletion_requests", "pending_deletions"):
+        if table_exists(db, table):
+            db.execute(f"UPDATE {table} SET requested_at=? WHERE target_signature='sig-stale-pending'", (old_time,))
+    db.commit()
+    relay._CleanupJob(db=db, db_lock=lock, max_ttl_seconds=default_max_ttl, interval_s=3600)._run_once()
+    check("the cleanup sweep purges pending requests older than max_ttl",
+          pending_count(db, "sig-stale-pending") == 0)
+    db.close()
+
+    # Migration: a database written by the previous schema keeps its pending
+    # rows in deletion_requests (confirmed = 0); they must survive the upgrade.
+    if squat_db_path.exists():
+        squat_db_path.unlink()
+    import sqlite3
+    legacy = sqlite3.connect(str(squat_db_path))
+    legacy.execute("""CREATE TABLE deletion_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, target_signature TEXT NOT NULL UNIQUE,
+        requester_pubkey TEXT NOT NULL, requester_recipient_id TEXT NOT NULL,
+        confirmed INTEGER NOT NULL, requested_at TEXT NOT NULL)""")
+    legacy_msg = build_signed_payload(sender_priv, recipient_pub_b64, "legacy pending")
+    legacy.execute("INSERT INTO deletion_requests (target_signature, requester_pubkey, requester_recipient_id, "
+                   "confirmed, requested_at) VALUES (?, ?, '', 0, ?)", (legacy_msg["signature"], owner_b64, now))
+    legacy.execute("INSERT INTO deletion_requests (target_signature, requester_pubkey, requester_recipient_id, "
+                   "confirmed, requested_at) VALUES ('legacy-confirmed', ?, 'rid', 1, ?)", (owner_b64, now))
+    legacy.commit()
+    legacy.close()
+    db = relay.init_db(str(squat_db_path))
+    lock = threading.Lock()
+    check("migration: legacy pending rows move out of deletion_requests",
+          db.execute("SELECT COUNT(*) FROM deletion_requests WHERE confirmed=0").fetchone()[0] == 0
+          and table_exists(db, "pending_deletions")
+          and pending_count(db, legacy_msg["signature"]) == 1)
+    check("migration: confirmed tombstones are kept", confirmed_requester(db, "legacy-confirmed") == owner_b64)
+    discard = gossip.resolve_deletion_request(db, lock, legacy_msg["signature"], legacy_msg["recipient_id"],
+                                              default_max_ttl)
+    check("migration: a migrated pending request still resolves for its owner", discard is True)
+    db.close()
+    squat_db_path.unlink()
 
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")

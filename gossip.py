@@ -903,7 +903,7 @@ def resolve_deletion_request(db: sqlite3.Connection, db_lock: threading.Lock,
     via a different, faster gossip path); if this relay did nothing for an
     unknown signature, the message would slip in moments later and the
     delete would be lost forever. handle_delete_request records that as a
-    PENDING deletion_requests row when the target isn't found yet; this
+    pending_deletions row when the target isn't found yet; this
     function is where that pending request gets resolved once the message
     actually arrives and its real, cryptographically-verified recipient_id
     becomes available to check against.
@@ -924,23 +924,32 @@ def resolve_deletion_request(db: sqlite3.Connection, db_lock: threading.Lock,
     pending request's claim didn't match and was cleaned up).
     """
     with db_lock:
-        row = db.execute(
-            "SELECT confirmed, requester_pubkey FROM deletion_requests WHERE target_signature = ?",
+        confirmed = db.execute(
+            "SELECT 1 FROM deletion_requests WHERE target_signature = ? AND confirmed = 1",
             (signature,)
         ).fetchone()
-    if row is None:
+        if confirmed is not None:
+            return True
+        pending = [r[0] for r in db.execute(
+            "SELECT requester_pubkey FROM pending_deletions WHERE target_signature = ? ORDER BY id ASC",
+            (signature,)
+        ).fetchall()]
+    if not pending:
         return False
 
-    confirmed, requester_pubkey = row
-    if confirmed:
-        return True
-
-    # Computed outside db_lock, between the read above and the write below —
-    # same lock-discipline reasoning as handle_delete_request.
-    candidate_ids = _candidate_recipient_ids(base64.b64decode(requester_pubkey), max_ttl_seconds)
-    matched = recipient_id in candidate_ids
+    # Every pending requester is checked (several may have filed, only the
+    # real recipient can match). Computed outside db_lock, between the read
+    # above and the write below — same lock-discipline reasoning as
+    # handle_delete_request.
+    requester_pubkey = next(
+        (pk for pk in pending
+         if recipient_id in _candidate_recipient_ids(base64.b64decode(pk), max_ttl_seconds)),
+        None,
+    )
+    matched = requester_pubkey is not None
 
     with db_lock:
+        db.execute("DELETE FROM pending_deletions WHERE target_signature = ?", (signature,))
         if matched:
             # _apply_confirmed_deletion (INSERT OR REPLACE, a fresh
             # autoincrement id), not a plain UPDATE that would preserve
@@ -956,8 +965,6 @@ def resolve_deletion_request(db: sqlite3.Connection, db_lock: threading.Lock,
             # messages is a harmless no-op here.
             _apply_confirmed_deletion(db, signature, requester_pubkey, recipient_id,
                                        datetime.now(timezone.utc).isoformat())
-        else:
-            db.execute("DELETE FROM deletion_requests WHERE target_signature = ?", (signature,))
         db.commit()
     return matched
 
@@ -980,6 +987,7 @@ def _apply_confirmed_deletion(db: sqlite3.Connection, target_signature: str, req
     peer the same way it already trusts it for ordinary message gossip.
     """
     db.execute("DELETE FROM messages WHERE signature = ?", (target_signature,))
+    db.execute("DELETE FROM pending_deletions WHERE target_signature = ?", (target_signature,))
     db.execute(
         "INSERT OR REPLACE INTO deletion_requests "
         "(target_signature, requester_pubkey, requester_recipient_id, confirmed, requested_at) "
@@ -1045,18 +1053,23 @@ def handle_delete_request(db: sqlite3.Connection, db_lock: threading.Lock, paylo
             # Record a PENDING request (unverified — there's nothing to
             # check ownership against yet) so a later arrival is still
             # caught by resolve_deletion_request, which redoes this same
-            # day-search once the real recipient_id is known. INSERT OR
-            # IGNORE: a confirmed or pending row may already exist for this
-            # exact signature (a repeat request, or the echo of this
-            # relay's own earlier fan-out); never downgrade an existing
-            # confirmed row.
-            db.execute(
-                "INSERT OR IGNORE INTO deletion_requests "
-                "(target_signature, requester_pubkey, requester_recipient_id, confirmed, requested_at) "
-                "VALUES (?, ?, ?, 0, ?)",
-                (target_signature, requester_pubkey, "", now),
-            )
-            db.commit()
+            # day-search once the real recipient_id is known. One row per
+            # (signature, requester), so an earlier request from someone
+            # else can never shadow the real recipient's; INSERT OR IGNORE
+            # only collapses a repeat from the SAME requester (or the echo
+            # of this relay's own fan-out). Nothing is recorded once a
+            # confirmed tombstone exists.
+            already_confirmed = db.execute(
+                "SELECT 1 FROM deletion_requests WHERE target_signature = ? AND confirmed = 1",
+                (target_signature,)
+            ).fetchone()
+            if already_confirmed is None:
+                db.execute(
+                    "INSERT OR IGNORE INTO pending_deletions "
+                    "(target_signature, requester_pubkey, requested_at) VALUES (?, ?, ?)",
+                    (target_signature, requester_pubkey, now),
+                )
+                db.commit()
         return {"status": "delete_requested"}, False
 
 

@@ -222,6 +222,28 @@ def init_db(path: str) -> sqlite3.Connection:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_deletion_requested_at ON deletion_requests(requested_at)"
     )
+    # Pending (not yet verifiable) delete requests live in their own table,
+    # one row per (signature, requester): with a single pending slot per
+    # signature, whoever filed first could squat it and silently block the
+    # real recipient's request. deletion_requests keeps confirmed rows only.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pending_deletions (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            target_signature  TEXT NOT NULL,
+            requester_pubkey  TEXT NOT NULL,
+            requested_at      TEXT NOT NULL,
+            UNIQUE (target_signature, requester_pubkey)
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pending_requested_at ON pending_deletions(requested_at)"
+    )
+    # Migration from the single-table schema: move legacy pending rows over.
+    conn.execute(
+        "INSERT OR IGNORE INTO pending_deletions (target_signature, requester_pubkey, requested_at) "
+        "SELECT target_signature, requester_pubkey, requested_at FROM deletion_requests WHERE confirmed = 0"
+    )
+    conn.execute("DELETE FROM deletion_requests WHERE confirmed = 0")
     conn.commit()
     return conn
 
@@ -716,6 +738,7 @@ class _CleanupJob:
         with self.db_lock:
             self.db.execute("DELETE FROM messages WHERE expires_at <= ?", (now,))
             self.db.execute("DELETE FROM deletion_requests WHERE requested_at <= ?", (tombstone_cutoff,))
+            self.db.execute("DELETE FROM pending_deletions WHERE requested_at <= ?", (tombstone_cutoff,))
             self.db.commit()
             self.db.execute("PRAGMA incremental_vacuum")
 
