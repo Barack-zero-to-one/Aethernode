@@ -34,6 +34,10 @@ import protocol
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 FAILURES = []
+# Inbox secrets of the test identities that receive mail, keyed by base64
+# public key, so helpers can address them the way a contact holding their
+# address would (see protocol.py § Secret Inbox Addresses).
+_TEST_SECRETS = {}
 
 
 def check(name, cond):
@@ -45,16 +49,21 @@ def check(name, cond):
 
 
 def build_signed_payload(sender_priv, recipient_pub_b64, message, ttl_seconds=3600, day_offset=0):
-    """day_offset=0 means addressed with TODAY's blind id (the normal case);
+    """day_offset=0 means addressed with TODAY's inbox id (the normal case);
     a nonzero offset simulates a message that was actually addressed on a
     past day, for testing the multi-day fetch/delete logic."""
+    if recipient_pub_b64.startswith(protocol.ADDRESS_PREFIX):
+        pub_der, secret = protocol.parse_address(recipient_pub_b64)
+        recipient_pub_b64 = base64.b64encode(pub_der).decode()
+    else:
+        pub_der, secret = base64.b64decode(recipient_pub_b64), _TEST_SECRETS[recipient_pub_b64]
     recipient_pub = client.b64_to_pubkey(recipient_pub_b64)
     enc = client.encrypt_message(message, recipient_pub)
     day = protocol.day_bucket(datetime.now(timezone.utc) - timedelta(days=day_offset))
     payload = {
         "version": "1",
         "sender_pubkey": client.pubkey_to_b64(sender_priv.public_key()),
-        "recipient_id": protocol.blind_recipient_id(base64.b64decode(recipient_pub_b64), day),
+        "recipient_id": protocol.inbox_recipient_id(protocol.inbox_day_key(secret, day), pub_der),
         "encrypted_key": enc["encrypted_key"],
         "nonce": enc["nonce"],
         "ciphertext": enc["ciphertext"],
@@ -65,16 +74,12 @@ def build_signed_payload(sender_priv, recipient_pub_b64, message, ttl_seconds=36
     return payload
 
 
-def build_delete_payload(priv, target_signature):
-    payload = {
-        "version": "1",
-        "action": "delete",
-        "target_signature": target_signature,
-        "recipient_pubkey": client.pubkey_to_b64(priv.public_key()),
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    }
-    payload["signature"] = client.sign_payload(payload, priv)
-    return payload
+def build_delete_payload(priv, target_signature, day_offset=0):
+    """Owner-style v2 delete: carries the day_key of the day the message was
+    addressed with (day_offset days ago) for priv's own inbox."""
+    day = protocol.day_bucket(datetime.now(timezone.utc) - timedelta(days=day_offset))
+    day_key = protocol.inbox_day_key(client.derive_inbox_secret(priv), day)
+    return client._build_delete_payload(priv, target_signature, day_key)
 
 
 def main() -> int:
@@ -84,27 +89,31 @@ def main() -> int:
     attacker_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     recipient_pub_b64 = client.pubkey_to_b64(recipient_priv.public_key())
     recipient_pub_der = base64.b64decode(recipient_pub_b64)
-    recipient_id = protocol.blind_recipient_id(recipient_pub_der, protocol.day_bucket(datetime.now(timezone.utc)))
+    recipient_secret = client.derive_inbox_secret(recipient_priv)
+    _TEST_SECRETS[recipient_pub_b64] = recipient_secret
+    recipient_address = protocol.format_address(recipient_pub_der, recipient_secret)
+    recipient_id = protocol.inbox_recipient_id(
+        protocol.inbox_day_key(recipient_secret, protocol.day_bucket(datetime.now(timezone.utc))), recipient_pub_der)
 
     default_max_ttl = relay.DEFAULT_MAX_TTL_SECONDS
 
-    # ─── 0. Rotating blind identifiers ──────────────────────────────────────
-    print("\n[0] blind_recipient_id / day_bucket")
+    # ─── 0. Rotating secret inbox identifiers ──────────────────────────────────────
+    print("\n[0] inbox_recipient_id / inbox_day_key / day_bucket")
 
     today = protocol.day_bucket(datetime.now(timezone.utc))
     yesterday = protocol.day_bucket(datetime.now(timezone.utc) - timedelta(days=1))
-    id_today = protocol.blind_recipient_id(recipient_pub_der, today)
-    id_yesterday = protocol.blind_recipient_id(recipient_pub_der, yesterday)
-    id_today_again = protocol.blind_recipient_id(recipient_pub_der, today)
+    id_today = protocol.inbox_recipient_id(protocol.inbox_day_key(recipient_secret, today), recipient_pub_der)
+    id_yesterday = protocol.inbox_recipient_id(protocol.inbox_day_key(recipient_secret, yesterday), recipient_pub_der)
+    id_today_again = protocol.inbox_recipient_id(protocol.inbox_day_key(recipient_secret, today), recipient_pub_der)
 
-    check("blind id is deterministic for the same (pubkey, day)", id_today == id_today_again)
-    check("blind id differs across different days for the same recipient", id_today != id_yesterday)
-    check("blind id output is 64 hex chars (same shape as the static address it replaces)",
+    check("inbox id is deterministic for the same (pubkey, day)", id_today == id_today_again)
+    check("inbox id differs across different days for the same recipient", id_today != id_yesterday)
+    check("inbox id output is 64 hex chars (same shape as the static address it replaces)",
           len(id_today) == 64 and all(c in "0123456789abcdef" for c in id_today))
 
     other_pub_der = base64.b64decode(client.pubkey_to_b64(sender_priv.public_key()))
-    check("blind id differs across different pubkeys for the same day",
-          protocol.blind_recipient_id(other_pub_der, today) != id_today)
+    check("inbox id differs across different pubkeys for the same day",
+          protocol.inbox_recipient_id(protocol.inbox_day_key(recipient_secret, today), other_pub_der) != id_today)
 
     # ─── 1. TTL validation (_validate_publish_payload) ──────────────────────
     print("\n[1] TTL validation (_validate_publish_payload)")
@@ -141,7 +150,7 @@ def main() -> int:
 
     addressed_yesterday = build_signed_payload(sender_priv, recipient_pub_b64, "still valid",
                                                 ttl_seconds=3600, day_offset=1)
-    check("message addressed with yesterday's blind id still validates",
+    check("message addressed with yesterday's inbox id still validates",
           relay._validate_publish_payload(addressed_yesterday) is None)
     check("...and its recipient_id is indeed yesterday's, not today's",
           addressed_yesterday["recipient_id"] == id_yesterday)
@@ -235,13 +244,13 @@ def main() -> int:
     db.commit()
 
     # ─── 4. resolve_deletion_request two-phase resolution ───────────────────
-    print("\n[4] resolve_deletion_request (two-phase pending/confirmed, day-search)")
+    print("\n[4] resolve_deletion_request (two-phase pending/confirmed, day_key)")
 
     sig_a = "sig-pending-match"
     db.execute(
-        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at) "
-        "VALUES (?, ?, ?)",
-        (sig_a, recipient_pub_b64, now),
+        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at, day_key) "
+        "VALUES (?, ?, ?, ?)",
+        (sig_a, recipient_pub_b64, now, base64.b64encode(protocol.inbox_day_key(recipient_secret, today)).decode()),
     )
     db.commit()
     discard = gossip.resolve_deletion_request(db, lock, sig_a, recipient_id, default_max_ttl)
@@ -251,23 +260,23 @@ def main() -> int:
 
     sig_a2 = "sig-pending-match-yesterday"
     db.execute(
-        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at) "
-        "VALUES (?, ?, ?)",
-        (sig_a2, recipient_pub_b64, now),
+        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at, day_key) "
+        "VALUES (?, ?, ?, ?)",
+        (sig_a2, recipient_pub_b64, now, base64.b64encode(protocol.inbox_day_key(recipient_secret, yesterday)).decode()),
     )
     db.commit()
     discard = gossip.resolve_deletion_request(db, lock, sig_a2, id_yesterday, default_max_ttl)
-    check("pending request matching a NON-today day-bucket -> discard (True), day-search works", discard is True)
+    check("pending request carrying a NON-today day_key -> discard (True)", discard is True)
 
     sig_b = "sig-pending-mismatch"
     db.execute(
-        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at) "
-        "VALUES (?, ?, ?)",
-        (sig_b, client.pubkey_to_b64(attacker_priv.public_key()), now),
+        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at, day_key) "
+        "VALUES (?, ?, ?, ?)",
+        (sig_b, client.pubkey_to_b64(attacker_priv.public_key()), now, base64.b64encode(protocol.inbox_day_key(client.derive_inbox_secret(attacker_priv), today)).decode()),
     )
     db.commit()
     discard = gossip.resolve_deletion_request(db, lock, sig_b, recipient_id, default_max_ttl)
-    check("pending request from a DIFFERENT pubkey (no day matches) -> proceed (False)", discard is False)
+    check("pending request from a DIFFERENT pubkey (its day_key cannot match) -> proceed (False)", discard is False)
     row = db.execute("SELECT 1 FROM pending_deletions WHERE target_signature=?", (sig_b,)).fetchone()
     check("...and the bogus pending row is cleaned up", row is None)
 
@@ -289,7 +298,7 @@ def main() -> int:
     db.commit()
 
     # ─── 5. handle_delete_request authorization (day-search) ───────────────
-    print("\n[5] handle_delete_request (authorization + oracle-resistance, day-search)")
+    print("\n[5] handle_delete_request (authorization + oracle-resistance, day_key)")
 
     msg = build_signed_payload(sender_priv, recipient_pub_b64, "secret content", ttl_seconds=3600)
     gossip.insert_message_and_maybe_gossip(db, lock, msg, recipient_id, now, None)
@@ -337,9 +346,12 @@ def main() -> int:
 
     msg_past = build_signed_payload(sender_priv, recipient_pub_b64, "old message", ttl_seconds=3600, day_offset=2)
     gossip.insert_message_and_maybe_gossip(db, lock, msg_past, msg_past["recipient_id"], now, None)
-    past_delete = build_delete_payload(recipient_priv, msg_past["signature"])
+    today_key_delete = build_delete_payload(recipient_priv, msg_past["signature"])
+    resp, did_confirm = gossip.handle_delete_request(db, lock, today_key_delete, default_max_ttl)
+    check("owner delete with TODAY's key on a message addressed 2 days ago -> not confirmed", did_confirm is False)
+    past_delete = build_delete_payload(recipient_priv, msg_past["signature"], day_offset=2)
     resp, did_confirm = gossip.handle_delete_request(db, lock, past_delete, default_max_ttl)
-    check("owner delete on a message addressed 2 days ago -> confirmed via day-search", did_confirm is True)
+    check("owner delete with that day's key on a message addressed 2 days ago -> confirmed", did_confirm is True)
     row = db.execute("SELECT 1 FROM messages WHERE signature=?", (msg_past["signature"],)).fetchone()
     check("...and that message row is actually gone", row is None)
 
@@ -359,11 +371,7 @@ def main() -> int:
                                   ttl_seconds=3600, day_offset=offset)
         gossip.insert_message_and_maybe_gossip(db, lock, m, m["recipient_id"], now, None)
 
-    candidate_ids = [
-        protocol.blind_recipient_id(recipient_pub_der,
-                                     protocol.day_bucket(datetime.now(timezone.utc) - timedelta(days=d)))
-        for d in range(5)  # today through 4 days back -- covers offsets 0, 1, 3 above
-    ]
+    candidate_ids = list(client._candidate_inbox(recipient_pub_der, recipient_secret, default_max_ttl))
     placeholders = ",".join("?" * len(candidate_ids))
     now_iso = datetime.now(timezone.utc).isoformat()
     rows = db.execute(
@@ -544,9 +552,9 @@ def main() -> int:
     check("/gossip/deletions query returns both confirmed tombstones", len(rows) == 2)
 
     db.execute(
-        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at) "
-        "VALUES (?, ?, ?)",
-        ("still-pending-signature", "x", now),
+        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at, day_key) "
+        "VALUES (?, ?, ?, ?)",
+        ("still-pending-signature", "x", now, ""),
     )
     db.commit()
     rows_after_pending = db.execute(
@@ -566,9 +574,9 @@ def main() -> int:
     # peer would never see it again.
     late_pending_sig = "late-pending-signature"
     db.execute(
-        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at) "
-        "VALUES (?, ?, ?)",
-        (late_pending_sig, recipient_pub_b64, now),
+        "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at, day_key) "
+        "VALUES (?, ?, ?, ?)",
+        (late_pending_sig, recipient_pub_b64, now, base64.b64encode(protocol.inbox_day_key(recipient_secret, today)).decode()),
     )
     db.commit()
     pending_id_before = db.execute(
@@ -715,9 +723,181 @@ def main() -> int:
     check("migration: confirmed tombstones are kept", confirmed_requester(db, "legacy-confirmed") == owner_b64)
     discard = gossip.resolve_deletion_request(db, lock, legacy_msg["signature"], legacy_msg["recipient_id"],
                                               default_max_ttl)
-    check("migration: a migrated pending request still resolves for its owner", discard is True)
+    check("migration: a legacy v1 pending request (no day_key) can no longer match and is dropped",
+          discard is False and pending_count(db, legacy_msg["signature"]) == 0)
     db.close()
     squat_db_path.unlink()
+
+    # ─── 18. Secret inbox address (quota lockout) ───────────────────────────
+    # recipient_id used to be HMAC(pubkey, day): a public key is public, so
+    # any stranger could address (and fill the quota of) anyone's inbox.
+    # The address a contact needs now also carries a secret derived from the
+    # recipient's private key, exchanged in person (QR).
+    print("\n[18] Secret inbox address (strangers cannot address an inbox)")
+    import contextlib
+    import hashlib
+    import hmac as hmac_mod
+    import io
+
+    fake_onion = "http://" + "a" * 56 + ".onion"
+    today = protocol.day_bucket(datetime.now(timezone.utc))
+    victim_pub_der = base64.b64decode(recipient_pub_b64)
+    stranger_guess = hmac_mod.new(victim_pub_der, today.encode(), hashlib.sha256).hexdigest()
+    has_api = all(hasattr(protocol, n) for n in ("inbox_day_key", "inbox_recipient_id", "format_address",
+                                                 "parse_address")) and hasattr(client, "derive_inbox_secret")
+    check("secret inbox address API exists (protocol + client)", has_api)
+
+    def run_cli(fn, *args, http_get=None, http_post=None):
+        original_get, original_post = client._http_get, client._http_post
+        if http_get:
+            client._http_get = http_get
+        if http_post:
+            client._http_post = http_post
+        out, code, error = io.StringIO(), 0, None
+        try:
+            with contextlib.redirect_stdout(out):
+                fn(*args)
+        except SystemExit as exc:
+            code = exc.code
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            client._http_get, client._http_post = original_get, original_post
+        return code, out.getvalue(), error
+
+    sent = []
+    contact_target = (protocol.format_address(victim_pub_der, client.derive_inbox_secret(recipient_priv))
+                      if has_api else recipient_pub_b64)
+    code, out, error = run_cli(client.cmd_send, sender_priv, fake_onion, contact_target, "hello",
+                               http_post=lambda url, body: (sent.append(body), {"status": "ok", "id": 1})[1])
+    real_id = sent[0]["recipient_id"] if sent else None
+    check(f"root cause: a stranger with only the public key cannot compute the inbox id a contact uses "
+          f"({error or code})", real_id is not None and real_id != stranger_guess)
+
+    if has_api:
+        secret = client.derive_inbox_secret(recipient_priv)
+        check("inbox secret is 32 bytes and stable for the same key",
+              len(secret) == 32 and secret == client.derive_inbox_secret(recipient_priv))
+        check("inbox secret differs between identities", secret != client.derive_inbox_secret(sender_priv))
+        address = protocol.format_address(victim_pub_der, secret)
+        check("address round-trips (aether1: prefix)",
+              address.startswith("aether1:") and protocol.parse_address(address) == (victim_pub_der, secret))
+        bad_addresses = {
+            "bare public key": recipient_pub_b64,
+            "wrong prefix": "aether2:" + address.split(":", 1)[1],
+            "missing secret": address.split(".")[0],
+            "short secret": address[:-4],
+            "invalid characters": address[:-3] + "!!!",
+            "empty": "",
+        }
+        for label, bad in bad_addresses.items():
+            try:
+                protocol.parse_address(bad)
+                outcome = "accepted"
+            except ValueError as exc:
+                outcome = str(exc)
+            check(f"parse_address rejects {label} ({outcome})", outcome != "accepted")
+        code, out, error = run_cli(client.cmd_send, sender_priv, fake_onion, recipient_pub_b64, "hello",
+                                   http_post=lambda url, body: {"status": "ok", "id": 1})
+        check("send refuses a bare public key with a clear message",
+              error is None and code == 1 and "A full AetherNode address is required" in out)
+
+        day_key = protocol.inbox_day_key(secret, today)
+        check("the contact's send uses today's secret inbox id",
+              real_id == protocol.inbox_recipient_id(day_key, victim_pub_der))
+        other_secret_id = protocol.inbox_recipient_id(protocol.inbox_day_key(b"\x00" * 32, today), victim_pub_der)
+        check("same public key with another secret gives another inbox id", other_secret_id != real_id)
+
+        # Quota: strangers filling the id they CAN compute no longer touch the real inbox.
+        q_path = REPO_ROOT / "_smoke_secret_inbox_test.db"
+        if q_path.exists():
+            q_path.unlink()
+        db = relay.init_db(str(q_path))
+        lock = threading.Lock()
+        for i in range(2):
+            junk = build_signed_payload(attacker_priv, recipient_pub_b64, f"junk {i}")
+            junk["recipient_id"] = stranger_guess
+            junk["signature"] = client.sign_payload({k: v for k, v in junk.items() if k != "signature"}, attacker_priv)
+            gossip.insert_message_and_maybe_gossip(db, lock, junk, stranger_guess, now, None,
+                                                   quota_max_messages=2, quota_max_bytes=10_000_000)
+        legit = build_signed_payload(sender_priv, address, "from a real contact")
+        is_new, _, quota_exceeded = gossip.insert_message_and_maybe_gossip(
+            db, lock, legit, legit["recipient_id"], now, None, quota_max_messages=2, quota_max_bytes=10_000_000)
+        check("a real contact is still accepted after strangers filled the id they can compute",
+              is_new is True and quota_exceeded is False)
+
+        candidates = client._candidate_inbox(victim_pub_der, secret, default_max_ttl)
+        check("fetch candidates cover the retention window and never include the stranger's id",
+              len(candidates) == -(-default_max_ttl // 86400) + 2 and stranger_guess not in candidates)
+        posted = []
+        stored = [json.loads(r[0]) for r in db.execute("SELECT payload FROM messages WHERE recipient_id IN (%s)"
+                  % ",".join("?" * len(candidates)), list(candidates)).fetchall()]
+        code, out, error = run_cli(client.cmd_fetch, recipient_priv, fake_onion, True,
+                                   http_get=lambda url: {"max_ttl_seconds": default_max_ttl},
+                                   http_post=lambda url, body: (posted.append((url, body)),
+                                                                {"messages": stored} if url.endswith("/fetch")
+                                                                else {"status": "deleted"})[1])
+        check(f"recipient fetches and decrypts the contact's message, not the junk ({error or code})",
+              error is None and "from a real contact" in out and "junk" not in out)
+        deletes = [b for u, b in posted if u.endswith("/delete")]
+        check("delete-after-read sends a v2 request carrying the message's own day_key",
+              len(deletes) == 1 and deletes[0].get("version") == "2"
+              and base64.b64decode(deletes[0]["day_key"]) == day_key)
+
+        # Deletion authorization by day_key + owner signature.
+        def v2_delete(priv, sig, key):
+            return client._build_delete_payload(priv, sig, key)
+
+        check("v2 delete payload passes relay validation",
+              relay._validate_delete_payload(v2_delete(recipient_priv, legit["signature"], day_key)) is None)
+        missing = v2_delete(recipient_priv, legit["signature"], day_key)
+        del missing["day_key"]
+        check("delete without day_key is rejected", relay._validate_delete_payload(missing) is not None)
+        bad_key = {**v2_delete(recipient_priv, legit["signature"], day_key), "day_key": "c2hvcnQ="}
+        bad_key["signature"] = client.sign_payload({k: v for k, v in bad_key.items() if k != "signature"},
+                                                   recipient_priv)
+        check("delete with a day_key that is not 32 bytes is rejected",
+              relay._validate_delete_payload(bad_key) is not None)
+
+        yesterday_key = protocol.inbox_day_key(secret, protocol.day_bucket(datetime.now(timezone.utc) - timedelta(days=1)))
+        _, ok = gossip.handle_delete_request(db, lock, v2_delete(recipient_priv, legit["signature"], yesterday_key),
+                                             default_max_ttl)
+        check("owner delete with another day's key does not delete", ok is False and gossip.message_exists(db, lock, legit["signature"]))
+        _, ok = gossip.handle_delete_request(db, lock, v2_delete(attacker_priv, legit["signature"], day_key),
+                                             default_max_ttl)
+        check("someone holding the right day_key but not the owner key cannot delete",
+              ok is False and gossip.message_exists(db, lock, legit["signature"]))
+        _, ok = gossip.handle_delete_request(db, lock, v2_delete(recipient_priv, legit["signature"], day_key),
+                                             default_max_ttl)
+        check("owner delete with the right day_key deletes",
+              ok is True and not gossip.message_exists(db, lock, legit["signature"]))
+
+        late = build_signed_payload(sender_priv, address, "arrives after its delete")
+        gossip.handle_delete_request(db, lock, v2_delete(attacker_priv, late["signature"], day_key), default_max_ttl)
+        gossip.handle_delete_request(db, lock, v2_delete(recipient_priv, late["signature"], day_key), default_max_ttl)
+        check("pending v2 delete resolves for the owner when the message arrives",
+              gossip.resolve_deletion_request(db, lock, late["signature"], late["recipient_id"], default_max_ttl) is True)
+
+        # Standalone `delete <signature>` finds the message's day by reading the inbox first.
+        target = build_signed_payload(sender_priv, address, "delete me by signature", day_offset=1)
+        posted.clear()
+        code, out, error = run_cli(client.cmd_delete, recipient_priv, fake_onion, target["signature"],
+                                   http_get=lambda url: {"max_ttl_seconds": default_max_ttl},
+                                   http_post=lambda url, body: (posted.append((url, body)),
+                                                                {"messages": [target]} if url.endswith("/fetch")
+                                                                else {"status": "deleted"})[1])
+        deletes = [b for u, b in posted if u.endswith("/delete")]
+        check(f"standalone delete uses the day_key of the day the message was addressed ({error or code})",
+              error is None and len(deletes) == 1 and base64.b64decode(deletes[0]["day_key"]) == yesterday_key)
+        posted.clear()
+        code, out, error = run_cli(client.cmd_delete, recipient_priv, fake_onion, "unknown-signature",
+                                   http_get=lambda url: {"max_ttl_seconds": default_max_ttl},
+                                   http_post=lambda url, body: (posted.append((url, body)), {"messages": []})[1])
+        check("standalone delete of a message not in the inbox exits 1 without sending a delete",
+              error is None and code == 1 and "not found in your inbox" in out
+              and not [u for u, _ in posted if u.endswith("/delete")])
+        db.close()
+        q_path.unlink()
 
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")

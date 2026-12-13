@@ -43,10 +43,13 @@ jobs:
           python -m py_compile
           relay.py gossip.py client.py protocol.py ratelimit.py
           simulate_partition.py stress_test_quota.py stress_test_quota_multiday.py
-          smoke_test.py
+          smoke_test.py test_quota_lockout.py
 
       - name: Run smoke tests (pure logic, no sockets)
         run: python smoke_test.py
+
+      - name: Quota lockout test (real RelayHandler over loopback TCP)
+        run: python test_quota_lockout.py
 
   integration:
     name: Integration (real AF_UNIX sockets, real relay.py subprocesses)

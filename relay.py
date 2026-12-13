@@ -65,7 +65,7 @@ REQUIRED_FIELDS = {
 
 # ─── Required fields every delete request must carry ──────────────────────────
 DELETE_REQUIRED_FIELDS = {
-    "version", "action", "target_signature", "recipient_pubkey", "timestamp", "signature"
+    "version", "action", "target_signature", "recipient_pubkey", "day_key", "timestamp", "signature"
 }
 
 # recipient_id is a SHA-256 hex digest (64 chars); cap generously above that to
@@ -91,7 +91,7 @@ _MAX_TTL_SECONDS = DEFAULT_MAX_TTL_SECONDS
 # would silently break every /fetch once an operator sets --max-ttl above
 # whatever that fixed number covers (--max-ttl has no upper bound in
 # argparse). Instead this is computed in main() from the same formula
-# client.py's/gossip.py's _candidate_recipient_ids use
+# client.py's _candidate_inbox use
 # (ceil(max_ttl_seconds/86400) + 1-day buffer + 1 for today), so it can
 # never fall out of sync with the actual lookback window regardless of how
 # --max-ttl is configured. Read-only after main() sets it; a conservative
@@ -232,9 +232,15 @@ def init_db(path: str) -> sqlite3.Connection:
             target_signature  TEXT NOT NULL,
             requester_pubkey  TEXT NOT NULL,
             requested_at      TEXT NOT NULL,
+            day_key           TEXT NOT NULL DEFAULT '',
             UNIQUE (target_signature, requester_pubkey)
         )
     """)
+    # Databases created before secret inbox addresses lack day_key; legacy
+    # pending rows keep '' and can never match (v1 requests carried no day).
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_deletions)")}
+    if "day_key" not in columns:
+        conn.execute("ALTER TABLE pending_deletions ADD COLUMN day_key TEXT NOT NULL DEFAULT ''")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_pending_requested_at ON pending_deletions(requested_at)"
     )
@@ -350,6 +356,16 @@ def _validate_delete_payload(payload: dict) -> str | None:
 
     if payload.get("action") != "delete":
         return "Invalid 'action'"
+
+    if payload.get("version") != "2":
+        return "Unsupported delete 'version' (expected '2')"
+
+    day_key = payload.get("day_key")
+    try:
+        if not isinstance(day_key, str) or len(base64.b64decode(day_key, validate=True)) != 32:
+            return "Invalid 'day_key'"
+    except ValueError:
+        return "Invalid 'day_key'"
 
     target_signature = payload.get("target_signature")
     if not isinstance(target_signature, str) or not (0 < len(target_signature) <= _MAX_SIGNATURE_LEN):
@@ -513,7 +529,7 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
         """
         POST, not GET-with-query-string: a rotating recipient_id means a
         client must ask for up to ~30 candidate day-buckets at once (see
-        client.py's _candidate_recipient_ids), and BaseHTTPRequestHandler's
+        client.py's _candidate_inbox), and BaseHTTPRequestHandler's
         inherited log_request() logs the full request line — including any
         query string — through RelayHandler's own log_message override. A
         GET with 30 ids in the query string would hand anyone with log
@@ -846,7 +862,7 @@ def main():
     global _MIN_TTL_SECONDS, _MAX_TTL_SECONDS, _MAX_FETCH_IDS
     _MIN_TTL_SECONDS = args.min_ttl
     _MAX_TTL_SECONDS = args.max_ttl
-    # Same formula as client.py's/gossip.py's _candidate_recipient_ids, so
+    # Same formula as client.py's _candidate_inbox, so
     # a /fetch request built for THIS relay's actual retention window can
     # never be rejected for exceeding a cap sized for a different one.
     _MAX_FETCH_IDS = -(-args.max_ttl // 86400) + 2

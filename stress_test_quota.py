@@ -32,6 +32,7 @@ stayed responsive throughout), 1 otherwise.
 """
 
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -51,6 +52,16 @@ import client   # noqa: E402  (path must be set up first)
 import gossip   # noqa: E402
 import protocol  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
+
+
+def _test_inbox_id(recipient_pub_b64: str) -> str:
+    """Today's secret inbox id for a test recipient. The inbox secret is a
+    test-only stand-in derived from the public key so builder and fetch agree;
+    real clients derive it from the private key (client.derive_inbox_secret)."""
+    pub_der = base64.b64decode(recipient_pub_b64)
+    secret = hashlib.sha256(b"aethernode-test-inbox-secret:" + pub_der).digest()
+    day = protocol.day_bucket(datetime.now(timezone.utc))
+    return protocol.inbox_recipient_id(protocol.inbox_day_key(secret, day), pub_der)
 
 # Overridable via env vars so CI can run a faster-but-still-real version on
 # every push (see .github/workflows/ci.yml) while a manual/local run still
@@ -99,9 +110,7 @@ def _build_junk_payload(sender_priv, recipient_pub_b64: str, index: int) -> dict
     payload = {
         "version": "1",
         "sender_pubkey": client.pubkey_to_b64(sender_priv.public_key()),
-        "recipient_id": protocol.blind_recipient_id(
-            base64.b64decode(recipient_pub_b64), protocol.day_bucket(datetime.now(timezone.utc))
-        ),
+        "recipient_id": _test_inbox_id(recipient_pub_b64),
         "encrypted_key": enc["encrypted_key"],
         "nonce": enc["nonce"],
         "ciphertext": enc["ciphertext"],
@@ -225,9 +234,7 @@ def main() -> int:
             # Verified directly via /fetch rather than derived from the
             # accepted/rejected counters above, so this also exercises the
             # real read path, not just the write path.
-            recipient_id = protocol.blind_recipient_id(
-                base64.b64decode(pub_b64), protocol.day_bucket(datetime.now(timezone.utc))
-            )
+            recipient_id = _test_inbox_id(pub_b64)
             status, fetch_result = _unix_request(
                 str(socket_path), "POST", "/fetch", {"ids": [recipient_id]}
             )

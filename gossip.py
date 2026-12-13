@@ -21,6 +21,7 @@ imported by client.py or protocol.py; it must never import relay.py.
 import base64
 import getpass
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -872,26 +873,21 @@ def check_recipient_quota(db: sqlite3.Connection, db_lock: threading.Lock, recip
         return total_bytes < max_bytes
 
 
-def _candidate_recipient_ids(pubkey_der: bytes, max_ttl_seconds: int) -> list[str]:
+def _owns_recipient_id(requester_pubkey_b64: str, day_key_b64: str, recipient_id: str) -> bool:
     """
-    Relay-side twin of client.py's _candidate_recipient_ids: every
-    blind_recipient_id a message from this pubkey could still legitimately
-    be using — today's, plus one for every day back through the relay's own
-    retention window, plus a one-day buffer for clock skew. Used to
-    authorize a delete request (and to resolve a pending one) without the
-    relay ever needing to be told which specific day a message was actually
-    addressed with — it just tries the small, bounded set of possibilities
-    itself. Pure in-memory HMAC work; callers must compute this BEFORE
-    acquiring db_lock, not inside it, so a delete request's day-search never
-    extends the critical section that serializes every other in-flight
-    relay operation.
+    True if recipient_id == HMAC(day_key, requester pubkey DER), i.e. the
+    signer of the delete request is the recipient the message was addressed
+    to on that day (see protocol.py § Secret Inbox Addresses). Malformed or
+    empty inputs (legacy v1 pending rows have no day_key) never match.
     """
-    lookback_days = -(-max_ttl_seconds // 86400) + 1  # ceil(max_ttl/86400) + 1-day buffer
-    now = datetime.now(timezone.utc)
-    return [
-        protocol.blind_recipient_id(pubkey_der, protocol.day_bucket(now - timedelta(days=offset)))
-        for offset in range(lookback_days + 1)  # inclusive of today
-    ]
+    try:
+        day_key = base64.b64decode(day_key_b64, validate=True)
+        pubkey_der = base64.b64decode(requester_pubkey_b64, validate=True)
+    except (ValueError, TypeError):
+        return False
+    if len(day_key) != 32:
+        return False
+    return hmac.compare_digest(protocol.inbox_recipient_id(day_key, pubkey_der), recipient_id)
 
 
 def resolve_deletion_request(db: sqlite3.Connection, db_lock: threading.Lock,
@@ -930,20 +926,17 @@ def resolve_deletion_request(db: sqlite3.Connection, db_lock: threading.Lock,
         ).fetchone()
         if confirmed is not None:
             return True
-        pending = [r[0] for r in db.execute(
-            "SELECT requester_pubkey FROM pending_deletions WHERE target_signature = ? ORDER BY id ASC",
+        pending = db.execute(
+            "SELECT requester_pubkey, day_key FROM pending_deletions WHERE target_signature = ? ORDER BY id ASC",
             (signature,)
-        ).fetchall()]
+        ).fetchall()
     if not pending:
         return False
 
     # Every pending requester is checked (several may have filed, only the
-    # real recipient can match). Computed outside db_lock, between the read
-    # above and the write below — same lock-discipline reasoning as
-    # handle_delete_request.
+    # real recipient can match). One HMAC each, computed outside db_lock.
     requester_pubkey = next(
-        (pk for pk in pending
-         if recipient_id in _candidate_recipient_ids(base64.b64decode(pk), max_ttl_seconds)),
+        (pk for pk, day_key in pending if _owns_recipient_id(pk, day_key, recipient_id)),
         None,
     )
     matched = requester_pubkey is not None
@@ -1005,14 +998,10 @@ def handle_delete_request(db: sqlite3.Connection, db_lock: threading.Lock, paylo
     identical payload verbatim (mirroring how /gossip/publish forwards an
     original client-signed publish unchanged).
 
-    recipient_id now rotates daily (see protocol.blind_recipient_id), so a
-    single static equality check against the row's recipient_id is no
-    longer possible — the relay doesn't know which day the target message
-    was addressed with. Since the row is already found by target_signature
-    (unique, day-independent), authorization instead tries every day the
-    requester's own pubkey could plausibly have produced within the
-    retention window (a small, bounded set — see _candidate_recipient_ids)
-    and checks the found row's recipient_id against that set.
+    Authorization: the request carries the day_key of the day the message
+    was addressed with, and is signed by recipient_pubkey; the found row's
+    recipient_id must equal HMAC(day_key, recipient_pubkey) (see
+    _owns_recipient_id and protocol.py § Secret Inbox Addresses).
 
     Returns (response_body, did_confirm) — did_confirm tells the caller
     whether to schedule mesh-wide fan-out of this same request to trusted
@@ -1022,17 +1011,14 @@ def handle_delete_request(db: sqlite3.Connection, db_lock: threading.Lock, paylo
     requester_pubkey = payload["recipient_pubkey"]
     now = datetime.now(timezone.utc).isoformat()
 
-    # Computed BEFORE acquiring db_lock — pure in-memory HMAC work over a
-    # small, bounded set of candidate days, must not extend the critical
-    # section that serializes every other in-flight relay operation.
-    candidate_ids = set(_candidate_recipient_ids(base64.b64decode(requester_pubkey), max_ttl_seconds))
+    day_key = payload["day_key"]
 
     with db_lock:
         row = db.execute(
             "SELECT recipient_id FROM messages WHERE signature = ?", (target_signature,)
         ).fetchone()
 
-        if row is not None and row[0] in candidate_ids:
+        if row is not None and _owns_recipient_id(requester_pubkey, day_key, row[0]):
             # Authorized: secure-delete the message (PRAGMA secure_delete +
             # journal_mode=TRUNCATE, set in init_db, make this an actual
             # overwrite, not just a freed page) and write a confirmed
@@ -1053,9 +1039,9 @@ def handle_delete_request(db: sqlite3.Connection, db_lock: threading.Lock, paylo
             # Record a PENDING request (unverified — there's nothing to
             # check ownership against yet) so a later arrival is still
             # caught by resolve_deletion_request, which redoes this same
-            # day-search once the real recipient_id is known. One row per
+            # day_key check once the real recipient_id is known. One row per
             # (signature, requester), so an earlier request from someone
-            # else can never shadow the real recipient's; INSERT OR IGNORE
+            # else can never shadow the real recipient's; the upsert
             # only collapses a repeat from the SAME requester (or the echo
             # of this relay's own fan-out). Nothing is recorded once a
             # confirmed tombstone exists.
@@ -1065,9 +1051,10 @@ def handle_delete_request(db: sqlite3.Connection, db_lock: threading.Lock, paylo
             ).fetchone()
             if already_confirmed is None:
                 db.execute(
-                    "INSERT OR IGNORE INTO pending_deletions "
-                    "(target_signature, requester_pubkey, requested_at) VALUES (?, ?, ?)",
-                    (target_signature, requester_pubkey, now),
+                    "INSERT INTO pending_deletions (target_signature, requester_pubkey, requested_at, day_key) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT (target_signature, requester_pubkey) "
+                    "DO UPDATE SET day_key = excluded.day_key, requested_at = excluded.requested_at",
+                    (target_signature, requester_pubkey, now, day_key),
                 )
                 db.commit()
         return {"status": "delete_requested"}, False
@@ -1405,7 +1392,7 @@ class AntiEntropySync:
 
         No fresh authorization check is performed on the pulled rows — a
         confirmed=1 row on the source peer already passed
-        handle_delete_request's day-search authorization check when it was
+        handle_delete_request's day_key authorization check when it was
         created there, and this relay already trusts that peer via the
         same mTLS-pinned mechanism it trusts for ordinary message gossip.
 

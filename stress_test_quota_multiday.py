@@ -6,8 +6,8 @@ storage quota once recipient_id rotates daily (see README, Data Retention):
 since the relay can never learn which day-bucket belongs to which real
 recipient (that blindness is the entire point of rotating identifiers), the
 quota is enforced per (recipient, day), not per recipient for its whole
-retention window. An attacker who already knows a victim's public key --
-the same information required to message them at all -- can precompute
+retention window. An attacker who holds a victim's address (only the
+victim's contacts do, or someone a contact leaked it to) can precompute
 every day-bucket within the relay's --max-ttl retention window right now
 and flood all of them in a single short burst, reaching a total ceiling of
 (quota * retention_days) in minutes, not the many real days an operator
@@ -168,15 +168,18 @@ def main() -> int:
         victim_pub_b64 = client.pubkey_to_b64(victim_priv.public_key())
         victim_pub_der = base64.b64decode(victim_pub_b64)
 
-        # The attacker's only "special" knowledge is the victim's public key
-        # -- the same information required to message them at all. Everything
-        # from here on is derivable by anyone who has that, with zero access
-        # to the relay's internals and zero need to wait real days.
-        print(f"Forging {RETENTION_DAYS} day-bucket identifiers from the victim's public key alone...")
+        # The attacker's only "special" knowledge is the victim's address
+        # (public key + inbox secret), as a contact or someone a contact
+        # leaked it to would have. A stranger with the public key alone can
+        # no longer compute these ids. Everything from here on is derivable
+        # from the address, with zero access to the relay's internals and
+        # zero need to wait real days.
+        victim_secret = client.derive_inbox_secret(victim_priv)
+        print(f"Forging {RETENTION_DAYS} day-bucket identifiers from the victim's leaked address...")
         forged_ids = [
-            protocol.blind_recipient_id(victim_pub_der, protocol.day_bucket(
+            protocol.inbox_recipient_id(protocol.inbox_day_key(victim_secret, protocol.day_bucket(
                 datetime.now(timezone.utc) - timedelta(days=offset)
-            ))
+            )), victim_pub_der)
             for offset in range(RETENTION_DAYS)
         ]
 
