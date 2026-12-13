@@ -624,29 +624,49 @@ def main() -> int:
     def raw_exchange(handler_cls, server_attrs, path, content_length, body):
         """Drive the real handler over a local socketpair and return (status, json)."""
         client_sock, server_sock = socket.socketpair()
+        client_sock.settimeout(10)
+        server_sock.settimeout(10)
+        head = (f"POST {path} HTTP/1.1\r\nHost: relay\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {content_length}\r\n"
+                f"Connection: close\r\n\r\n").encode()
+
+        def write_request():
+            # In its own thread: socketpair buffers are small on macOS, so a
+            # body larger than the buffer blocks until the handler reads it
+            # (or until the server end closes, when the fixed handler never
+            # reads it at all).
+            try:
+                client_sock.sendall(head + body)
+                client_sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+        writer = threading.Thread(target=write_request, daemon=True)
+        writer.start()
         try:
-            client_sock.settimeout(10)
-            head = (f"POST {path} HTTP/1.1\r\nHost: relay\r\n"
-                    f"Content-Type: application/json\r\nContent-Length: {content_length}\r\n"
-                    f"Connection: close\r\n\r\n").encode()
-            client_sock.sendall(head + body)
-            client_sock.shutdown(socket.SHUT_WR)
             handler_cls(server_sock, ("", 0), types.SimpleNamespace(**server_attrs))
             # Read the full response BEFORE closing the server end: closing a
             # socket with unread request bytes makes Windows send a reset that
             # would discard the response (a test artifact, not relay behavior).
             raw = b""
             while b"\r\n\r\n" not in raw:
-                raw += client_sock.recv(65536)
+                chunk = client_sock.recv(65536)
+                if not chunk:
+                    raise ConnectionError("handler closed without a response")
+                raw += chunk
             head_part, body_part = raw.split(b"\r\n\r\n", 1)
             declared = int([ln.split(b":", 1)[1] for ln in head_part.split(b"\r\n")
                             if ln.lower().startswith(b"content-length:")][0])
             while len(body_part) < declared:
-                body_part += client_sock.recv(65536)
+                chunk = client_sock.recv(65536)
+                if not chunk:
+                    break
+                body_part += chunk
             status = int(head_part.split(b" ", 2)[1])
             return status, json.loads(body_part[:declared])
         finally:
             server_sock.close()
+            writer.join(timeout=10)
             client_sock.close()
 
     relay_attrs = {"db": None, "gossip_ctx": None, "client_publish_limiter": None,
