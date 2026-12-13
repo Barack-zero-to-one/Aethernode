@@ -1280,6 +1280,73 @@ def main() -> int:
             client._KEY_DIR = original_key_dir
             shutil.rmtree(chat_home, ignore_errors=True)
 
+    # ─── 21. Animated banner (register and chat) ──────────────────────────
+    print("\n[21] Animated banner")
+    has_banner = hasattr(client, "show_banner")
+    check("banner API exists (client.show_banner)", has_banner)
+    if has_banner:
+        class FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        def run_banner(stream, env):
+            sleeps = []
+            saved = {k: os.environ.get(k) for k in ("NO_COLOR", "AETHER_NO_ANIMATION")}
+            try:
+                for k in saved:
+                    os.environ.pop(k, None)
+                os.environ.update(env)
+                client.show_banner(stream=stream, sleep=sleeps.append)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            return stream.getvalue(), sleeps
+
+        def visible(text):
+            return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+
+        import re
+        out, sleeps = run_banner(io.StringIO(), {})
+        check("not a terminal: static banner, no sleep, no cursor movement",
+              not sleeps and not re.search(r"\x1b\[[0-9]*[FAH]|\x1b\[\?25", out))
+        check("the banner says 'coded by BARACK OS'", "coded by BARACK OS" in visible(out))
+        check("the banner draws the bitcoin coin and the AETHERNODE title",
+              "#######." in visible(out) and visible(out).count("#   #") >= 3)
+        check("the banner text is pure ASCII (safe on a cp1252 console)",
+              all(ord(ch) < 128 for ch in visible(out)))
+        try:
+            visible(out).encode("cp1252")
+            cp1252_ok = True
+        except UnicodeEncodeError:
+            cp1252_ok = False
+        check("the banner encodes in cp1252", cp1252_ok)
+
+        out, sleeps = run_banner(FakeTTY(), {})
+        check(f"in a terminal the banner animates ({len(sleeps)} frames, {sum(sleeps):.2f}s)",
+              5 <= len(sleeps) <= 40 and 0.3 <= sum(sleeps) <= 1.5)
+        moves = list(re.finditer(r"\x1b\[[0-9]+F", out))
+        check("the animation redraws in place and restores the cursor",
+              bool(moves) and out.count("\x1b[?25l") == 1 and out.count("\x1b[?25h") == 1
+              and out.index("\x1b[?25h") > moves[-1].start())
+        final = visible(out[moves[-1].end():]) if moves else ""
+        check("after the last redraw: full coin, full title and 'coded by BARACK OS'",
+              "#######." in final and final.count("#   #") >= 3 and "coded by BARACK OS" in final)
+
+        out, sleeps = run_banner(FakeTTY(), {"NO_COLOR": "1"})
+        check("NO_COLOR: no ANSI code at all and no animation", "\x1b" not in out and not sleeps
+              and "coded by BARACK OS" in out)
+        out, sleeps = run_banner(FakeTTY(), {"AETHER_NO_ANIMATION": "1"})
+        check("AETHER_NO_ANIMATION: static banner", not sleeps and not re.search(r"\x1b\[[0-9]+F", out))
+
+        code, out, error = run_cli(client.cmd_register, recipient_priv)
+        check(f"register shows the banner ({error})", error is None and "coded by BARACK OS" in out)
+        code, out, error = run_cli(client.cmd_send, sender_priv, fake_onion, client.my_address(recipient_priv), "x",
+                                   http_post=lambda url, body: {"status": "ok", "id": 1})
+        check("send stays plain for scripts (no banner)", "coded by BARACK OS" not in out)
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:
