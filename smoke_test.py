@@ -600,6 +600,111 @@ def main() -> int:
     db.close()
     sync_db_path.unlink()
 
+    # ─── 11. Signature base64 malleability ──────────────────────────────────
+    # 'signature' is excluded from the signed canonical form, while dedup
+    # (UNIQUE, message_exists) and tombstones compare the exact string. Any
+    # second spelling that decodes to the same bytes would therefore be a
+    # "new" message to the relay: a deleted message could be resurrected
+    # mesh-wide and one message could fill a recipient's quota.
+    print("\n[11] Signature base64 malleability (one spelling per signature)")
+
+    def signature_variants(sig):
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        variants = {
+            "trailing newline": sig + "\n",
+            "leading '!'": "!" + sig,
+            "space in the middle": sig[:100] + " " + sig[100:],
+            "extra '=' padding": sig + "=",
+            "padding stripped": sig.rstrip("="),
+        }
+        if sig.endswith("==") and not sig.endswith("==="):
+            # The last data char before '==' carries 4 unused padding bits:
+            # flipping one yields a different string with identical bytes.
+            last = sig[-3]
+            flipped = alphabet[alphabet.index(last) ^ 1]
+            variants["non-zero padding bits"] = sig[:-3] + flipped + "=="
+        urlsafe = sig.replace("+", "-").replace("/", "_")
+        if urlsafe != sig:
+            variants["urlsafe alphabet"] = urlsafe
+        return variants
+
+    pub_msg = build_signed_payload(sender_priv, recipient_pub_b64, "malleability target", ttl_seconds=3600)
+    pub_variants = signature_variants(pub_msg["signature"])
+    check("RSA-2048 signature ends with '==' so the padding-bits variant is exercised",
+          "non-zero padding bits" in pub_variants)
+    if "non-zero padding bits" in pub_variants:
+        check("...and that variant decodes (non-strict) to the very same bytes",
+              base64.b64decode(pub_variants["non-zero padding bits"]) == base64.b64decode(pub_msg["signature"]))
+
+    check("canonical signature still accepted by _validate_publish_payload",
+          relay._validate_publish_payload(pub_msg) is None)
+    check("canonical signature still accepted by client.verify_payload_signature",
+          client.verify_payload_signature(pub_msg) is True)
+
+    for label, variant in pub_variants.items():
+        forged = {**pub_msg, "signature": variant}
+        check(f"publish with {label} signature rejected with the exact error",
+              relay._validate_publish_payload(forged) == "Signature verification failed — message rejected")
+        check(f"client rejects {label} signature",
+              client.verify_payload_signature(forged) is False)
+
+    for label, bad in {"empty": "", "None": None, "int": 123, "list": [pub_msg["signature"]]}.items():
+        forged = {**pub_msg, "signature": bad}
+        try:
+            err = relay._validate_publish_payload(forged)
+            client_ok = client.verify_payload_signature(forged)
+            raised = False
+        except Exception:
+            raised = True
+        check(f"{label} signature refused cleanly (no exception)",
+              not raised and err == "Signature verification failed — message rejected" and client_ok is False)
+
+    del_payload_ok = build_delete_payload(recipient_priv, pub_msg["signature"])
+    check("canonical delete signature still accepted", relay._validate_delete_payload(del_payload_ok) is None)
+    for label, variant in signature_variants(del_payload_ok["signature"]).items():
+        forged = {**del_payload_ok, "signature": variant}
+        check(f"delete with {label} signature rejected with the exact error",
+              relay._validate_delete_payload(forged) == "Signature verification failed — delete request rejected")
+
+    # Real effect: a confirmed deletion must not be undone by re-spelling the
+    # signature. Mirrors relay._do_publish's order of gates.
+    mall_db_path = REPO_ROOT / "_smoke_malleability_test.db"
+    if mall_db_path.exists():
+        mall_db_path.unlink()
+    db = relay.init_db(str(mall_db_path))
+    lock = threading.Lock()
+    now = datetime.now(timezone.utc).isoformat()
+
+    def publish_like_relay(payload):
+        sig = payload.get("signature")
+        if isinstance(sig, str) and gossip.message_exists(db, lock, sig):
+            return "duplicate"
+        if relay._validate_publish_payload(payload) is not None:
+            return "rejected"
+        if gossip.resolve_deletion_request(db, lock, payload["signature"], payload["recipient_id"], default_max_ttl):
+            return "discarded"
+        is_new, _, _ = gossip.insert_message_and_maybe_gossip(db, lock, payload, payload["recipient_id"], now, None)
+        return "inserted" if is_new else "duplicate"
+
+    check("original message is published", publish_like_relay(pub_msg) == "inserted")
+    _, did_confirm = gossip.handle_delete_request(db, lock, del_payload_ok, default_max_ttl)
+    check("owner deletion is confirmed", did_confirm is True)
+    check("republishing the canonical signature is discarded by the tombstone",
+          publish_like_relay(pub_msg) == "discarded")
+    for label, variant in pub_variants.items():
+        outcome = publish_like_relay({**pub_msg, "signature": variant})
+        check(f"deleted message NOT resurrected via {label} signature (got {outcome})",
+              outcome in ("rejected", "discarded", "duplicate"))
+    remaining = db.execute("SELECT COUNT(*) FROM messages WHERE recipient_id = ?",
+                           (pub_msg["recipient_id"],)).fetchone()[0]
+    check("no row left for the recipient after the deletion", remaining == 0)
+
+    fresh = build_signed_payload(sender_priv, recipient_pub_b64, "a genuinely new message", ttl_seconds=3600)
+    check("a genuinely new canonical message is still accepted", publish_like_relay(fresh) == "inserted")
+
+    db.close()
+    mall_db_path.unlink()
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:

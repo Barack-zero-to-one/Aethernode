@@ -35,7 +35,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 
 import gossip
 import ratelimit
-from protocol import MAX_PUBLISH_BODY_BYTES
+from protocol import MAX_PUBLISH_BODY_BYTES, decode_canonical_b64
 
 # gossip.py's own print statements (e.g. its relay-key-unencrypted warning)
 # share this same process's stdout/stderr, so reconfiguring here covers
@@ -240,7 +240,7 @@ def verify_signature(payload: dict, pubkey_field: str = "sender_pubkey") -> bool
     an address, not by a sender proving authorship of a message.
     """
     try:
-        signature  = base64.b64decode(payload["signature"])
+        signature  = decode_canonical_b64(payload["signature"])
         pub_der    = base64.b64decode(payload[pubkey_field])
         public_key = serialization.load_der_public_key(pub_der)
 
