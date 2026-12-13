@@ -8,6 +8,7 @@ dependency on client-only libraries (PySocks) by importing this module.
 
 import hashlib
 import hmac
+import os
 from datetime import datetime, timezone
 
 # Every plaintext is padded to one of these sizes before AES-256-GCM
@@ -26,6 +27,23 @@ _LARGEST_CIPHERTEXT_BYTES = PAD_BUCKETS[-1] + 16  # + AES-GCM authentication tag
 _LARGEST_CIPHERTEXT_B64_BYTES = 4 * ((_LARGEST_CIPHERTEXT_BYTES + 2) // 3)
 _JSON_FIELD_OVERHEAD_BYTES = 1_320
 MAX_PUBLISH_BODY_BYTES = _LARGEST_CIPHERTEXT_B64_BYTES + _JSON_FIELD_OVERHEAD_BYTES
+
+
+def write_private_file(path, data: bytes) -> None:
+    """
+    Write `data` to `path` so the file is owner-only (0600) from the moment
+    it holds any byte: created with mode 0600 instead of the umask default,
+    and an already existing file (possibly 0644) is narrowed with fchmod
+    BEFORE being truncated and rewritten. Shared by client.py and gossip.py,
+    which must not import each other. POSIX modes do not exist on Windows,
+    where the mode argument is ignored.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fh.fileno(), 0o600)
+        fh.truncate(0)
+        fh.write(data)
 
 
 # ─── Rotating Blind Recipient Identifiers (metadata-hiding) ──────────────────
