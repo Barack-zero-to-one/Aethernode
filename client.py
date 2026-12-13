@@ -830,7 +830,7 @@ def main():
         epilog="""
 examples:
   python client.py register
-  python client.py send http://<56charbase32>.onion <BOB_PUBKEY> "Hello, free world"
+  python client.py send http://<56charbase32>.onion <BOB_ADDRESS> "Hello, free world"
   python client.py fetch http://<56charbase32>.onion
 
   # Two identities on one machine (testing Alice ↔ Bob):
