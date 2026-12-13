@@ -160,7 +160,7 @@ def generate_relay_identity(identity_dir: Path, key_passphrase_env: str | None =
         serialization.BestAvailableEncryption(passphrase)
         if passphrase is not None else serialization.NoEncryption()
     )
-    key_path.write_bytes(
+    protocol.write_private_file(key_path,
         key.private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8,
