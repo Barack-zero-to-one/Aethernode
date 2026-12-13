@@ -899,6 +899,107 @@ def main() -> int:
         db.close()
         q_path.unlink()
 
+    # ─── 19. Sender clock ahead of the recipient's (UTC day rollover) ───────
+    # Inbox ids rotate at 00:00 UTC. A sender whose clock is already past
+    # midnight addresses "tomorrow"; the recipient only looked backwards, so
+    # the message stayed invisible until the recipient's own midnight. The
+    # relay now accepts one more id and advertises it; old relays keep the
+    # old window so /fetch is never refused.
+    print("\n[19] Sender clock ahead (tomorrow's inbox id)")
+    import http.server as http_server_mod
+    import urllib.error as urllib_error
+    import urllib.request as urlreq
+    import ratelimit
+
+    lookback = -(-default_max_ttl // 86400) + 1
+    tomorrow_msg = build_signed_payload(sender_priv, recipient_address, "sent just after the sender's midnight",
+                                        day_offset=-1)
+    t_path = REPO_ROOT / "_smoke_clock_test.db"
+    if t_path.exists():
+        t_path.unlink()
+    db = relay.init_db(str(t_path))
+    gossip.insert_message_and_maybe_gossip(db, threading.Lock(), tomorrow_msg, tomorrow_msg["recipient_id"], now, None)
+    server = http_server_mod.ThreadingHTTPServer(("127.0.0.1", 0), relay.RelayHandler)
+    server.daemon_threads = True
+    server.db, server.gossip_ctx = db, None
+    server.client_publish_limiter = ratelimit.RateLimiter(
+        global_capacity=10_000, global_refill_per_second=ratelimit.per_minute(10_000),
+        per_identity_capacity=10_000, per_identity_refill_per_second=ratelimit.per_minute(10_000))
+    server.recipient_quota_max_messages, server.recipient_quota_max_bytes = 1000, 50 * 1024 * 1024
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base_url = "http://%s:%d" % server.server_address
+
+    def loopback(method, path, body=None):
+        req = urlreq.Request(base_url + path, method=method,
+                             data=None if body is None else json.dumps(body).encode(),
+                             headers={"Content-Type": "application/json"})
+        try:
+            with urlreq.urlopen(req, timeout=30) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib_error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        status, health = loopback("GET", "/health")
+        check(f"/health advertises max_fetch_ids = ceil(max_ttl/1 day) + 3 (got {health.get('max_fetch_ids')})",
+              status == 200 and health.get("max_fetch_ids") == lookback + 2)
+        ids_ok = [f"{i:064x}" for i in range(lookback + 2)]
+        status, _ = loopback("POST", "/fetch", {"ids": ids_ok})
+        check(f"/fetch accepts {len(ids_ok)} ids (one more than before)", status == 200)
+        status, body = loopback("POST", "/fetch", {"ids": ids_ok + ["f" * 64]})
+        check(f"/fetch still refuses {len(ids_ok) + 1} ids", status == 400)
+
+        def via_loopback_get(url):
+            return loopback("GET", "/" + url.split("/", 3)[3])[1]
+
+        posted_ids = []
+
+        def via_loopback_post(url, body):
+            if url.endswith("/fetch"):
+                posted_ids.append(list(body["ids"]))
+            return loopback("POST", "/" + url.split("/", 3)[3], body)[1]
+
+        code, out, error = run_cli(client.cmd_fetch, recipient_priv, fake_onion,
+                                   http_get=via_loopback_get, http_post=via_loopback_post)
+        check(f"a message addressed with tomorrow's id is fetched and decrypted ({error or code})",
+              error is None and "sent just after the sender's midnight" in out)
+        check("the client asked for today, the lookback window and tomorrow",
+              posted_ids and len(posted_ids[0]) == lookback + 2
+              and tomorrow_msg["recipient_id"] in posted_ids[0])
+
+        posted_ids.clear()
+        code, out, error = run_cli(client.cmd_fetch, recipient_priv, fake_onion,
+                                   http_get=lambda url: {"max_ttl_seconds": default_max_ttl},
+                                   http_post=via_loopback_post)
+        check("against an old relay (no max_fetch_ids) the client keeps the old window",
+              error is None and posted_ids and len(posted_ids[0]) == lookback + 1
+              and tomorrow_msg["recipient_id"] not in posted_ids[0])
+
+        posted_ids.clear()
+        code, out, error = run_cli(client.cmd_fetch, recipient_priv, fake_onion,
+                                   http_get=lambda url: {"max_ttl_seconds": default_max_ttl,
+                                                         "max_fetch_ids": lookback + 1},
+                                   http_post=via_loopback_post)
+        check("a relay advertising too small a cap also keeps the old window",
+              error is None and posted_ids and len(posted_ids[0]) == lookback + 1)
+
+        posted = []
+        code, out, error = run_cli(client.cmd_delete, recipient_priv, fake_onion, tomorrow_msg["signature"],
+                                   http_get=via_loopback_get,
+                                   http_post=lambda url, body: (posted.append((url, body)),
+                                                                via_loopback_post(url, body))[1])
+        deletes = [b for u, b in posted if u.endswith("/delete")]
+        tomorrow_key = protocol.inbox_day_key(
+            recipient_secret, protocol.day_bucket(datetime.now(timezone.utc) + timedelta(days=1)))
+        check(f"standalone delete finds a tomorrow-addressed message and deletes it ({error or code})",
+              error is None and len(deletes) == 1 and base64.b64decode(deletes[0]["day_key"]) == tomorrow_key
+              and not gossip.message_exists(db, relay.DB_LOCK, tomorrow_msg["signature"]))
+    finally:
+        server.shutdown()
+        server.server_close()
+        db.close()
+        t_path.unlink()
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:

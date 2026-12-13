@@ -653,22 +653,33 @@ def cmd_send(private_key, relay_url: str, recipient_address: str, message: str, 
 
 # ─── Command: fetch ───────────────────────────────────────────────────────────
 
-def _candidate_inbox(pubkey_der: bytes, inbox_secret: bytes, max_ttl_seconds: int) -> dict:
+def _candidate_inbox(pubkey_der: bytes, inbox_secret: bytes, max_ttl_seconds: int,
+                     include_tomorrow: bool = False) -> dict:
     """
     {recipient_id: day_key} for every inbox id a message addressed to this identity could
     still legitimately be using: today's, plus one for every day back
     through the relay's own retention window (a message sent up to
     max_ttl_seconds ago and not yet expired could have been addressed with
     any of those days' identifiers), plus one extra buffer day for clock
-    skew between this client and whoever sent the message.
+    skew between this client and whoever sent the message. With
+    include_tomorrow, also tomorrow's id, for a sender whose clock already
+    passed 00:00 UTC (only sent to relays that advertise room for it).
     """
     lookback_days = -(-max_ttl_seconds // 86400) + 1  # ceil(max_ttl/86400) + 1-day buffer
     now = datetime.now(timezone.utc)
     candidates = {}
-    for offset in range(lookback_days + 1):  # inclusive of today
+    for offset in range(-1 if include_tomorrow else 0, lookback_days + 1):  # inclusive of today
         day_key = inbox_day_key(inbox_secret, day_bucket(now - timedelta(days=offset)))
         candidates[inbox_recipient_id(day_key, pubkey_der)] = day_key
     return candidates
+
+
+def _relay_accepts_tomorrow(health: dict, max_ttl_seconds: int) -> bool:
+    """Older relays cap /fetch at ceil(max_ttl/1 day) + 2 ids and do not
+    advertise max_fetch_ids; only add tomorrow's id where it fits."""
+    cap = health.get("max_fetch_ids")
+    needed = -(-max_ttl_seconds // 86400) + 3
+    return isinstance(cap, int) and not isinstance(cap, bool) and cap >= needed
 
 
 def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
@@ -691,7 +702,8 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
         sys.exit(1)
     max_ttl_seconds = health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK)
 
-    candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds)
+    candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds,
+                                  include_tomorrow=_relay_accepts_tomorrow(health, max_ttl_seconds))
 
     try:
         result = _http_post(f"{relay_url}/fetch", {"ids": list(candidates)})
@@ -786,7 +798,8 @@ def cmd_delete(private_key, relay_url: str, target_signature: str):
     try:
         health = _http_get(f"{relay_url}/health")
         max_ttl_seconds = health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK)
-        candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds)
+        candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds,
+                                      include_tomorrow=_relay_accepts_tomorrow(health, max_ttl_seconds))
         inbox = _http_post(f"{relay_url}/fetch", {"ids": list(candidates)}).get("messages", [])
     except ConnectionError as exc:
         print(f"\n  {RED}✗ {exc}{RESET}\n")
