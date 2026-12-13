@@ -600,6 +600,58 @@ def main() -> int:
     db.close()
     sync_db_path.unlink()
 
+    # ─── 16. Private key never readable by others, even briefly ─────────────
+    # Keys were written with Path.write_bytes (mode from the umask, often
+    # 0644) and only chmod-ed to 0600 afterwards, leaving a window where
+    # other local users could read the private key. Path.chmod is disabled
+    # here to observe the mode the file is actually CREATED with.
+    print("\n[16] Private key file permissions at creation")
+    import stat as stat_mod
+
+    if os.name != "posix":
+        print("  SKIP  POSIX file modes do not exist on this platform (covered by Linux/macOS CI)")
+    else:
+        original_chmod = Path.chmod
+        old_umask = os.umask(0)
+        perm_home = Path(tempfile.mkdtemp(prefix="aethernode-smoke-perms-"))
+        orig_home, orig_priv, orig_pub = client._KEY_DIR, client.PRIV_KEY_FILE, client.PUB_KEY_FILE
+        try:
+            Path.chmod = lambda self, mode, **kw: None
+            client._KEY_DIR = perm_home
+            client.PRIV_KEY_FILE = perm_home / "identity.pem"
+            client.PUB_KEY_FILE = perm_home / "identity.pub"
+
+            def mode_of(p):
+                return stat_mod.S_IMODE(os.stat(p).st_mode)
+
+            client._generate_keypair(None)
+            check(f"client key created 0600 under umask 0 (got {oct(mode_of(client.PRIV_KEY_FILE))})",
+                  mode_of(client.PRIV_KEY_FILE) == 0o600)
+            check("...and it still loads", client.load_or_generate_identity(None) is not None)
+
+            client.PRIV_KEY_FILE.unlink()
+            client.PRIV_KEY_FILE.write_bytes(b"old world-readable key")
+            os.chmod(client.PRIV_KEY_FILE, 0o644)
+            os.environ["_SMOKE_PERM_PASS"] = "perm-test-passphrase"
+            client._generate_keypair("_SMOKE_PERM_PASS")
+            check(f"overwriting an existing 0644 key file leaves it 0600 (got {oct(mode_of(client.PRIV_KEY_FILE))})",
+                  mode_of(client.PRIV_KEY_FILE) == 0o600)
+            check("...and the encrypted key still loads with its passphrase",
+                  client.load_or_generate_identity("_SMOKE_PERM_PASS") is not None)
+
+            relay_dir = perm_home / "relay-identity"
+            relay_dir.mkdir()
+            gossip.generate_relay_identity(relay_dir, None)
+            relay_key = relay_dir / gossip.RELAY_KEY_FILE
+            check(f"relay identity key created 0600 under umask 0 (got {oct(mode_of(relay_key))})",
+                  mode_of(relay_key) == 0o600)
+        finally:
+            Path.chmod = original_chmod
+            os.umask(old_umask)
+            client._KEY_DIR, client.PRIV_KEY_FILE, client.PUB_KEY_FILE = orig_home, orig_priv, orig_pub
+            os.environ.pop("_SMOKE_PERM_PASS", None)
+            shutil.rmtree(perm_home, ignore_errors=True)
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:
