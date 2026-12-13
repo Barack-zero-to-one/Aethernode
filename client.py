@@ -35,6 +35,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import banner
 import socks  # PySocks — SOCKS5 client used to route all relay traffic through Tor
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -591,113 +592,11 @@ def _http_get(url: str) -> dict:
 
 
 # ─── Banner ───────────────────────────────────────────────────────────────────
-# Shown by register and chat only; send/fetch/delete stay plain for scripts.
-# Pure ASCII on purpose: a cp1252 console cannot print block characters or
-# the bitcoin sign. Animated only on a real terminal, never with NO_COLOR
-# (https://no-color.org) or AETHER_NO_ANIMATION, and for about one second.
 
-_TITLE_FONT = {
-    "A": [" ### ", "#   #", "#####", "#   #", "#   #"],
-    "E": ["#####", "#    ", "#### ", "#    ", "#####"],
-    "T": ["#####", "  #  ", "  #  ", "  #  ", "  #  "],
-    "H": ["#   #", "#   #", "#####", "#   #", "#   #"],
-    "R": ["#### ", "#   #", "#### ", "#  # ", "#   #"],
-    "N": ["#   #", "##  #", "# # #", "#  ##", "#   #"],
-    "O": [" ### ", "#   #", "#   #", "#   #", " ### "],
-    "D": ["#### ", "#   #", "#   #", "#   #", "#### "],
-}
-_TITLE = "AETHERNODE"
-_COIN_FRAMES = (
-    ["   |  |    ", " #######.  ", "  ##    ## ", "  ##    ## ", "  #######  ",
-     "  ##    ## ", "  ##    ## ", " #######'  ", "   |  |    "],
-    ["    ||     ", "   ####.   ", "    #  #   ", "    #  #   ", "    ###    ",
-     "    #  #   ", "    #  #   ", "   ####'   ", "    ||     "],
-    ["     |     ", "     |     ", "     |     ", "     |     ", "     |     ",
-     "     |     ", "     |     ", "     |     ", "     |     "],
-    ["    ||     ", "   .####   ", "   #  #    ", "   #  #    ", "    ###    ",
-     "   #  #    ", "   #  #    ", "   '####   ", "    ||     "],
-)
-_BANNER_FRAMES = 12
-_BANNER_FRAME_SECONDS = 0.09
-
-
-def _banner_lines(coin: list, letters: int, color: bool) -> list:
-    """One frame: the coin on the left, the first `letters` title letters on the right."""
-    yellow, cyan, reset = (YELLOW, CYAN, RESET) if color else ("", "", "")
-    title_width = len(_TITLE) * 6 - 1
-    lines = []
-    for row, coin_row in enumerate(coin):
-        title_row = row - 2
-        if 0 <= title_row < 5:
-            text = " ".join(_TITLE_FONT[c][title_row] for c in _TITLE[:letters])
-        else:
-            text = ""
-        lines.append(f"  {yellow}{coin_row}{reset}   {cyan}{text.ljust(title_width)}{reset}")
-    return lines
-
-
-def _enable_windows_ansi(stream) -> bool:
-    """Turn on ANSI processing for a Windows console; True if usable."""
-    if os.name != "nt":
-        return True
-    try:
-        import ctypes
-        import msvcrt
-        handle = msvcrt.get_osfhandle(stream.fileno())
-        mode = ctypes.c_uint32()
-        kernel32 = ctypes.windll.kernel32
-        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            return False
-        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
-    except Exception:
-        return False
-
-
-def show_banner(stream=None, sleep=time.sleep) -> None:
-    stream = stream or sys.stdout
-    color = "NO_COLOR" not in os.environ
-    try:
-        is_tty = stream.isatty()
-    except (AttributeError, ValueError):
-        is_tty = False
-    animate = (is_tty and color and "AETHER_NO_ANIMATION" not in os.environ
-               and (not hasattr(stream, "fileno") or _stream_supports_ansi(stream)))
-    dim, bold, reset = (DIM, BOLD, RESET) if color else ("", "", "")
-    tagline = [
-        "",
-        f"  {dim}zero-trust messaging over Tor{reset}",
-        f"  {bold}coded by BARACK OS{reset}",
-        "",
-    ]
-    height = len(_COIN_FRAMES[0])
-    stream.write("\n")
-    if animate:
-        stream.write("\x1b[?25l")
-        try:
-            for i in range(_BANNER_FRAMES):
-                if i:
-                    stream.write(f"\x1b[{height}F")
-                frame = _COIN_FRAMES[i % len(_COIN_FRAMES)]
-                letters = min(len(_TITLE), i + 1)
-                stream.write("\n".join(_banner_lines(frame, letters, color)) + "\n")
-                stream.flush()
-                sleep(_BANNER_FRAME_SECONDS)
-            stream.write(f"\x1b[{height}F")
-            stream.write("\n".join(_banner_lines(_COIN_FRAMES[0], len(_TITLE), color)) + "\n")
-        finally:
-            stream.write("\x1b[?25h")
-    else:
-        stream.write("\n".join(_banner_lines(_COIN_FRAMES[0], len(_TITLE), color)) + "\n")
-    stream.write("\n".join(tagline) + "\n")
-    stream.flush()
-
-
-def _stream_supports_ansi(stream) -> bool:
-    try:
-        stream.fileno()
-    except (OSError, ValueError, AttributeError):
-        return True  # not a real file (e.g. a test double): nothing to enable
-    return _enable_windows_ansi(stream)
+def show_banner(stream=None, sleep=time.sleep, size=None) -> None:
+    """The intro banner (see banner.py). Shown by register and chat only;
+    send, fetch and delete stay plain for scripts."""
+    banner.play_intro(stream or sys.stdout, sleep=sleep, size=size)
 
 
 # ─── Command: register ────────────────────────────────────────────────────────
@@ -1121,7 +1020,8 @@ class _ChatSession:
         self.say(f"  {GREEN}me >{RESET} {_safe_display(text, multiline=True)}")
 
 
-def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds=None):
+def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds=None,
+             sleep=time.sleep, header_tick: float = 0.12):
     """Write to a saved contact by name and see their replies as they arrive.
     Enter on an empty line refreshes; /q (or Ctrl+C, Ctrl+D) quits."""
     try:
@@ -1143,11 +1043,15 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
     if poll_seconds is None:
         poll_seconds = max(5, _env_int("AETHER_POLL_SECONDS", DEFAULT_POLL_SECONDS))
 
-    show_banner()
-    print(f"{BOLD}{CYAN}  AetherNode — Chat with {name}{RESET}")
-    print(f"  {DIM}Type a message and press Enter. Empty line: refresh. /q: quit.{RESET}")
-    print(f"  {'─' * 50}")
+    show_banner(sleep=sleep)
     session = _ChatSession(private_key, relay_url, name, contacts[name])
+    # On a large enough terminal the coin keeps spinning in a header pinned
+    # above the chat; it prints under the same lock as the chat itself.
+    header = banner.StickyHeader(sys.stdout, session.lock, f"Chat with {name}", tick=header_tick)
+    if not header.start():
+        print(f"{BOLD}{CYAN}  AetherNode — Chat with {name}{RESET}")
+        print(f"  {DIM}Type a message and press Enter. Empty line: refresh. /q: quit.{RESET}")
+        print(f"  {'─' * 50}")
     session.refresh()
 
     stop = threading.Event()
@@ -1175,6 +1079,7 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
     finally:
         stop.set()
         poller.join(timeout=5)
+        header.stop()
     print(f"  {DIM}Bye.{RESET}\n")
 
 

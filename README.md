@@ -115,6 +115,7 @@ On Windows, replace `AETHER_HOME=~/.aether_bob` with `set AETHER_HOME=%USERPROFI
 | `python client.py add <name> <address> [--replace]` | Save a contact's address under a name (stored owner-only, with your key) |
 | `python client.py contacts` | List saved contacts with a short fingerprint to compare in person |
 | `python client.py chat <name> [--relay <relay.onion>]` | Write to a saved contact and see verified replies as they arrive; empty line refreshes, `/q` quits. Nothing of the conversation is stored on disk |
+| `AETHER_NO_ANIMATION=1` / `NO_COLOR=1` | Show the `register`/`chat` banner without animation (`NO_COLOR` also drops colors); in `chat` the animated header pins the spinning coin above the messages |
 | `--socks-host` / `--socks-port` (on `send`/`fetch`/`delete`) | Tor SOCKS5 proxy to use (default `127.0.0.1:9050`, or `$AETHER_SOCKS_HOST`/`$AETHER_SOCKS_PORT`) |
 | `--key-passphrase-env ENV_VAR` (any `client.py` command) | Encrypt/decrypt your identity key at rest using a passphrase from the named environment variable, prompting interactively if unset (opt-in; see Hardening) |
 | `python relay.py --socket-path ./aether-relay.sock` | Start a relay node (persists to `aether.db`) |

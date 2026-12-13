@@ -16,11 +16,13 @@ Run directly with:
 """
 import base64
 import json
+import math
 import os
 import shutil
 import sys
 import tempfile
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1281,22 +1283,42 @@ def main() -> int:
             shutil.rmtree(chat_home, ignore_errors=True)
 
     # ─── 21. Animated banner (register and chat) ──────────────────────────
+    # Order: green "coded by BARACK OS" first, then the bitcoin coin alone,
+    # then the AETHERNODE title, then an honest "coming soon" bitcoin line.
+    # In chat the coin keeps spinning in a header pinned above the messages.
     print("\n[21] Animated banner")
-    has_banner = hasattr(client, "show_banner")
-    check("banner API exists (client.show_banner)", has_banner)
+    import re
+    try:
+        import banner
+    except ImportError:
+        banner = None
+    has_banner = banner is not None and all(
+        hasattr(banner, n) for n in ("play_intro", "coin_frame", "StickyHeader", "BITCOIN_LINE",
+                                     "barack_art", "title_art")) and hasattr(client, "show_banner")
+    check("banner API exists (banner.play_intro, coin_frame, StickyHeader, BITCOIN_LINE)", has_banner)
     if has_banner:
+        ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|[78])")
+
+        def visible(text):
+            return ANSI_RE.sub("", text)
+
         class FakeTTY(io.StringIO):
             def isatty(self):
                 return True
 
-        def run_banner(stream, env):
+        class Cp1252Stream(io.StringIO):
+            @property
+            def encoding(self):
+                return "cp1252"
+
+        def run_banner(stream, env, size=(120, 40)):
             sleeps = []
             saved = {k: os.environ.get(k) for k in ("NO_COLOR", "AETHER_NO_ANIMATION")}
             try:
                 for k in saved:
                     os.environ.pop(k, None)
                 os.environ.update(env)
-                client.show_banner(stream=stream, sleep=sleeps.append)
+                client.show_banner(stream=stream, sleep=sleeps.append, size=size)
             finally:
                 for k, v in saved.items():
                     if v is None:
@@ -1305,47 +1327,185 @@ def main() -> int:
                         os.environ[k] = v
             return stream.getvalue(), sleeps
 
-        def visible(text):
-            return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+        def first_index(lines, pred):
+            return next((i for i, ln in enumerate(lines) if pred(ln)), None)
 
-        import re
+        barack_rows = [r.strip() for r in banner.barack_art(True) if r.strip()]
+        title_rows = [r.strip() for r in banner.title_art(True) if r.strip()]
+        honest = "Coming soon: send bitcoin peer to peer from AetherNode"
+
+        # ── static layout ──
         out, sleeps = run_banner(io.StringIO(), {})
-        check("not a terminal: static banner, no sleep, no cursor movement",
-              not sleeps and not re.search(r"\x1b\[[0-9]*[FAH]|\x1b\[\?25", out))
-        check("the banner says 'coded by BARACK OS'", "coded by BARACK OS" in visible(out))
-        check("the banner draws the bitcoin coin and the AETHERNODE title",
-              "#######." in visible(out) and visible(out).count("#   #") >= 3)
-        check("the banner text is pure ASCII (safe on a cp1252 console)",
-              all(ord(ch) < 128 for ch in visible(out)))
-        try:
-            visible(out).encode("cp1252")
-            cp1252_ok = True
-        except UnicodeEncodeError:
-            cp1252_ok = False
-        check("the banner encodes in cp1252", cp1252_ok)
+        lines = visible(out).split("\n")
+        i_coded = first_index(lines, lambda ln: ln.strip() == "coded by")
+        i_barack = first_index(lines, lambda ln: ln.strip() == barack_rows[0])
+        i_coin = first_index(lines, lambda ln: "@" in ln)
+        i_title = first_index(lines, lambda ln: ln.strip() == title_rows[0])
+        i_btc = first_index(lines, lambda ln: honest in ln)
+        check(f"order: 'coded by', BARACK OS, coin, AETHERNODE, bitcoin line "
+              f"({i_coded}, {i_barack}, {i_coin}, {i_title}, {i_btc})",
+              None not in (i_coded, i_barack, i_coin, i_title, i_btc)
+              and i_coded < i_barack < i_coin < i_title < i_btc)
+        check("BARACK OS is drawn in big letters (every row of the art is present)",
+              all(any(ln.strip() == row for ln in lines) for row in barack_rows))
+        check("the coin is never on the same line as the AETHERNODE title",
+              not any("@" in ln and any(row in ln for row in title_rows) for ln in lines))
+        check("not a terminal: static, no sleep, no cursor movement",
+              not sleeps and not re.search(r"\x1b\[[0-9]*[FAH]|\x1b\[\?25|\x1b[78]", out))
+        check("the bitcoin line is honest: 'coming soon', never 'you can send'",
+              honest in visible(out) and banner.BITCOIN_LINE == honest
+              and not re.search(r"you can (now )?send", visible(out), re.I))
 
+        # ── colors ──
+        out, sleeps = run_banner(FakeTTY(), {"AETHER_NO_ANIMATION": "1"})
+        green_rows = [ln for ln in out.split("\n") if any(row in visible(ln) for row in barack_rows)]
+        check("BARACK OS is green on every row",
+              len(green_rows) == len(barack_rows) and all(banner.GREEN in ln for ln in green_rows))
+        check("AETHER_NO_ANIMATION: static banner, no sleep",
+              not sleeps and not re.search(r"\x1b\[[0-9]+F", out))
+
+        # ── the coin really spins ──
+        frames = [tuple(banner.coin_frame(k * math.pi / 8)) for k in range(16)]
+        edge = [f for f in frames if all(len(row.strip()) <= 2 for row in f)]
+        check(f"coin: {len(set(frames))} distinct frames per turn, including the edge view",
+              len(set(frames)) >= 8 and edge)
+        check("coin: same width at opposite angles (the glint mirrors), constant canvas size",
+              [len(r.strip()) for r in banner.coin_frame(0.7)] == [len(r.strip()) for r in banner.coin_frame(-0.7)]
+              and banner.coin_frame(0.7) != banner.coin_frame(-0.7)
+              and len({(len(f), len(f[0])) for f in frames}) == 1)
+        check("coin: the front face carries the bitcoin B", sum(row.count("#") for row in frames[0]) >= 20)
+
+        # ── animated intro ──
         out, sleeps = run_banner(FakeTTY(), {})
-        check(f"in a terminal the banner animates ({len(sleeps)} frames, {sum(sleeps):.2f}s)",
-              5 <= len(sleeps) <= 40 and 0.3 <= sum(sleeps) <= 1.5)
+        vis = visible(out)
+        check(f"in a terminal the intro animates ({len(sleeps)} frames, {sum(sleeps):.2f}s)",
+              20 <= len(sleeps) <= 120 and 1.5 <= sum(sleeps) <= 4.0)
+        check("BARACK OS comes first: it is complete before any coin frame",
+              barack_rows[-1] in vis and "@" in vis and vis.index(barack_rows[-1]) < vis.index("@"))
         moves = list(re.finditer(r"\x1b\[[0-9]+F", out))
-        check("the animation redraws in place and restores the cursor",
+        check("the intro redraws in place, hides the cursor once and restores it once at the end",
               bool(moves) and out.count("\x1b[?25l") == 1 and out.count("\x1b[?25h") == 1
               and out.index("\x1b[?25h") > moves[-1].start())
+        coin_states = {m.group(0) for m in re.finditer(r"(\x1b\[[0-9;]*m)\(B\)", out)}
+        check(f"the small (B) signs twinkle ({len(coin_states)} light states)", len(coin_states) >= 2)
         final = visible(out[moves[-1].end():]) if moves else ""
-        check("after the last redraw: full coin, full title and 'coded by BARACK OS'",
-              "#######." in final and final.count("#   #") >= 3 and "coded by BARACK OS" in final)
+        check("after the last redraw: full coin, full title and the bitcoin line",
+              "@" in final and all(row in final for row in title_rows) and honest in final)
 
+        # ── fallbacks ──
+        out, _ = run_banner(Cp1252Stream(), {})
+        try:
+            out.encode("cp1252")
+            cp_ok = True
+        except UnicodeEncodeError:
+            cp_ok = False
+        check("a cp1252 stream gets pure ASCII art", cp_ok and all(ord(ch) < 128 for ch in out))
+        out, _ = run_banner(io.StringIO(), {}, size=(50, 40))
+        check("a 50-column terminal gets no line wider than 50",
+              max(len(ln) for ln in visible(out).split("\n")) <= 50)
         out, sleeps = run_banner(FakeTTY(), {"NO_COLOR": "1"})
-        check("NO_COLOR: no ANSI code at all and no animation", "\x1b" not in out and not sleeps
-              and "coded by BARACK OS" in out)
-        out, sleeps = run_banner(FakeTTY(), {"AETHER_NO_ANIMATION": "1"})
-        check("AETHER_NO_ANIMATION: static banner", not sleeps and not re.search(r"\x1b\[[0-9]+F", out))
+        check("NO_COLOR: no ANSI code at all and no animation", "\x1b" not in out and not sleeps)
 
+        # ── which commands show it ──
         code, out, error = run_cli(client.cmd_register, recipient_priv)
-        check(f"register shows the banner ({error})", error is None and "coded by BARACK OS" in out)
+        ascii_barack = [r.strip() for r in banner.barack_art(False) if r.strip()]
+        check(f"register shows the banner, in block or ASCII letters for this terminal ({error})",
+              error is None and "coded by" in out
+              and (all(row in out for row in barack_rows) or all(row in out for row in ascii_barack)))
         code, out, error = run_cli(client.cmd_send, sender_priv, fake_onion, client.my_address(recipient_priv), "x",
                                    http_post=lambda url, body: {"status": "ok", "id": 1})
-        check("send stays plain for scripts (no banner)", "coded by BARACK OS" not in out)
+        check("send stays plain for scripts (no banner)", "coded by" not in out and "@" not in out)
+
+        # ── chat: the coin keeps spinning in a pinned header ──
+        chat_home = Path(tempfile_mod.mkdtemp(prefix="aether-banner-"))
+        original_key_dir, original_size = client._KEY_DIR, banner.terminal_size
+        client._KEY_DIR = chat_home
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                client.cmd_set_relay(fake_onion)
+                client.cmd_add(sender_priv, "bob", client.my_address(recipient_priv), False)
+            store2 = []
+
+            def relay_post2(url, body):
+                if url.endswith("/publish"):
+                    store2.append(body)
+                    return {"status": "ok", "id": len(store2)}
+                return {"messages": [m for m in store2 if m.get("recipient_id") in set(body["ids"])]}
+
+            def chat_in_tty(size, lines):
+                banner.terminal_size = lambda: os.terminal_size(size)
+                tty = FakeTTY()
+                original_get, original_post = client._http_get, client._http_post
+                client._http_get = lambda url: {"max_ttl_seconds": default_max_ttl}
+                client._http_post = relay_post2
+                saved_env = {k: os.environ.pop(k, None) for k in ("NO_COLOR", "AETHER_NO_ANIMATION")}
+                threads_before = threading.active_count()
+                error = None
+                try:
+                    it = iter(lines)
+
+                    def fake_input(prompt=""):
+                        step = next(it)
+                        return step() if callable(step) else step
+
+                    with contextlib.redirect_stdout(tty):
+                        client.cmd_chat(sender_priv, "bob", None, input_fn=fake_input, poll_seconds=3600,
+                                        sleep=lambda s: None, header_tick=0.05)
+                except BaseException as exc:  # noqa: BLE001 -- reported as a failed check
+                    error = f"{type(exc).__name__}: {exc}"
+                finally:
+                    client._http_get, client._http_post = original_get, original_post
+                    for k, v in saved_env.items():
+                        if v is not None:
+                            os.environ[k] = v
+                return tty.getvalue(), error, threading.active_count() <= threads_before
+
+            def wait_then(text):
+                def step():
+                    time.sleep(0.4)
+                    return text
+                return step
+
+            out, error, stopped = chat_in_tty((120, 40), [wait_then("hello Bob"), "/q"])
+            region = re.search(r"\x1b\[([0-9]+);40r", out)
+            redraws = re.findall(r"\x1b7(?:(?!\x1b8).)*\x1b8", out, re.S)
+            check(f"chat in a 120x40 terminal pins a header and scrolls below it ({error})",
+                  error is None and region is not None and int(region.group(1)) >= 12)
+            check(f"the header coin keeps spinning while you type ({len(redraws)} redraws)",
+                  len(redraws) >= 3 and len({visible(r) for r in redraws}) >= 2
+                  and all("@" in visible(r) or "|" in visible(r) for r in redraws))
+            check("the header credits BARACK OS in green and shows the bitcoin line",
+                  any(banner.GREEN in r and "coded by BARACK OS" in visible(r) for r in redraws)
+                  and any(honest in visible(r) for r in redraws))
+            check("the header never carries the AETHERNODE title next to the coin",
+                  not any(row in visible(r) for r in redraws for row in title_rows))
+            check("messages still go out and show in the chat", "me > hello Bob" in visible(out))
+            check("after /q the scroll region is reset and the header thread is stopped",
+                  out.rfind("\x1b[r") > out.rfind("\x1b8") and stopped)
+
+            try:
+                import pyte
+            except ImportError:
+                pyte = None
+            if pyte is None:
+                print("  SKIP  real terminal rendering (pyte not installed)")
+            else:
+                screen = pyte.Screen(120, 40)
+                screen.set_mode(pyte.modes.LNM)
+                pyte.Stream(screen).feed(out[:out.rfind("\x1b[r")])
+                rows = screen.display
+                top = int(region.group(1)) - 1 if region else 12
+                check("rendered: coin and green credit stay at the top of the screen",
+                      any("@" in r or "|" in r for r in rows[:top]) and any("coded by BARACK OS" in r for r in rows[:top]))
+                check("rendered: messages appear below the header, never over it",
+                      any("me > hello Bob" in r for r in rows[top:]) and not any("me >" in r for r in rows[:top]))
+
+            out, error, stopped = chat_in_tty((120, 20), ["hello again", "/q"])
+            check(f"a 20-row terminal: no pinned header, the chat still works ({error})",
+                  error is None and not re.search(r"\x1b\[[0-9]+;[0-9]+r", out) and "me > hello again" in visible(out))
+        finally:
+            client._KEY_DIR, banner.terminal_size = original_key_dir, original_size
+            shutil.rmtree(chat_home, ignore_errors=True)
 
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
