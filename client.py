@@ -26,6 +26,7 @@ import os
 import re
 import socket
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,8 +38,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from protocol import (PAD_BUCKETS, day_bucket, format_address, inbox_day_key,
-                      inbox_recipient_id, parse_address)
+from protocol import (PAD_BUCKETS, day_bucket, decode_canonical_b64, format_address, inbox_day_key,
+                      inbox_recipient_id, parse_address, write_private_file)
 
 # Every status line below uses ANSI color codes and a few Unicode symbols
 # (checkmarks, crosses). A legacy 8-bit console encoding (cp1252, still the
@@ -66,6 +67,40 @@ DEFAULT_TTL_SECONDS = 7 * 24 * 3600
 # version relay that simply omitted the field for some other reason is
 # still correct.
 DEFAULT_MAX_TTL_SECONDS_FALLBACK = 30 * 24 * 3600
+
+# Everything a relay returns is untrusted. Bound the work a relay can make
+# this client do: the lookback window it can request (one HMAC and one id
+# per day) and the size of any response body read into memory.
+_MAX_CLIENT_LOOKBACK_SECONDS = 365 * 24 * 3600
+_MAX_RESPONSE_BYTES = 256 * 1024 * 1024
+_MAX_ERROR_DETAIL_BYTES = 4096
+
+# ─── Untrusted Text Display ───────────────────────────────────────────────────
+# Decrypted text and 'timestamp' come from any sender; error details and
+# statuses come from the relay. Printed raw, ANSI/C1 control sequences,
+# carriage returns or bidi overrides could erase or forge this client's own
+# lines (such as the green "Signature verified"). Every network-derived
+# value goes through _safe_display before it is printed.
+_BIDI_CONTROLS = frozenset("\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_CONTENT_CONTINUATION = "\n  │ "
+
+
+def _safe_display(value, multiline: bool = False) -> str:
+    """Escape control and bidi characters so they show as visible text.
+    With multiline=True, newlines are kept but every continuation line is
+    prefixed so it stays visibly inside the message block."""
+    out = []
+    for ch in str(value):
+        if ch == "\t" or (ch == "\n" and multiline):
+            out.append(ch)
+        elif unicodedata.category(ch) == "Cc" or ch in _BIDI_CONTROLS:
+            code = ord(ch)
+            out.append(f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    text = "".join(out)
+    return text.replace("\n", _CONTENT_CONTINUATION) if multiline else text
+
 
 # ─── Terminal Colors (ANSI — no external dependencies) ───────────────────────
 GREEN  = "\033[92m"
@@ -139,7 +174,7 @@ def _generate_keypair(key_passphrase_env: str | None = None):
         serialization.BestAvailableEncryption(passphrase)
         if passphrase is not None else serialization.NoEncryption()
     )
-    PRIV_KEY_FILE.write_bytes(
+    write_private_file(PRIV_KEY_FILE,
         private_key.private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8,
@@ -341,7 +376,7 @@ def verify_payload_signature(payload: dict) -> bool:
     Returns True if the payload is authentic and unmodified, False otherwise.
     """
     try:
-        sig_bytes  = base64.b64decode(payload["signature"])
+        sig_bytes  = decode_canonical_b64(payload["signature"])
         public_key = b64_to_pubkey(payload["sender_pubkey"])
         canonical  = {k: v for k, v in payload.items() if k != "signature"}
         canonical_bytes = json.dumps(
@@ -501,6 +536,27 @@ def _get_opener():
 
 # ─── Network Helpers ──────────────────────────────────────────────────────────
 
+def _read_json_object(resp) -> dict:
+    """Read a bounded relay response and require a JSON object."""
+    data = resp.read(_MAX_RESPONSE_BYTES + 1)
+    if len(data) > _MAX_RESPONSE_BYTES:
+        raise ConnectionError(f"Relay response exceeds {_MAX_RESPONSE_BYTES} bytes")
+    try:
+        value = json.loads(data)
+    except ValueError as exc:
+        raise ConnectionError("Relay returned invalid JSON") from exc
+    if not isinstance(value, dict):
+        raise ConnectionError("Relay returned a JSON value that is not an object")
+    return value
+
+
+def _validated_max_ttl(value) -> int:
+    """A positive integer number of seconds, clamped to the client's own bound."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"Relay reported an invalid max_ttl_seconds: {value!r}")
+    return min(value, _MAX_CLIENT_LOOKBACK_SECONDS)
+
+
 def _http_post(url: str, body: dict) -> dict:
     """POST JSON to relay over Tor. Raises ConnectionError with a human-readable message."""
     try:
@@ -519,9 +575,9 @@ def _http_post(url: str, body: dict) -> dict:
     )
     try:
         with _get_opener().open(req, timeout=_HTTP_TIMEOUT) as resp:
-            return json.loads(resp.read())
+            return _read_json_object(resp)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")
+        detail = exc.read(_MAX_ERROR_DETAIL_BYTES).decode(errors="replace")
         raise ConnectionError(f"HTTP {exc.code}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise ConnectionError(
@@ -544,9 +600,9 @@ def _http_get(url: str) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "AetherNode/1.0"})
     try:
         with _get_opener().open(req, timeout=_HTTP_TIMEOUT) as resp:
-            return json.loads(resp.read())
+            return _read_json_object(resp)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")
+        detail = exc.read(_MAX_ERROR_DETAIL_BYTES).decode(errors="replace")
         raise ConnectionError(f"HTTP {exc.code}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise ConnectionError(
@@ -617,7 +673,7 @@ def cmd_send(private_key, relay_url: str, recipient_address: str, message: str, 
         enc = encrypt_message(message, recipient_public_key)
     except ValueError as exc:
         print(f"{RED}failed{RESET}")
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
     print(f"{GREEN}done{RESET}")
 
@@ -643,11 +699,11 @@ def cmd_send(private_key, relay_url: str, recipient_address: str, message: str, 
     try:
         result = _http_post(f"{relay_url}/publish", payload)
         print(f"{GREEN}done{RESET}")
-        relay_id = result.get("id", "?")
+        relay_id = _safe_display(result.get("id", "?"))
         print(f"\n  {GREEN}{BOLD}✓ Message delivered  (relay ID: {relay_id}){RESET}\n")
     except ConnectionError as exc:
         print(f"{RED}failed{RESET}")
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
 
 
@@ -698,9 +754,13 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
     try:
         health = _http_get(f"{relay_url}/health")
     except ConnectionError as exc:
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
-    max_ttl_seconds = health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK)
+    try:
+        max_ttl_seconds = _validated_max_ttl(health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK))
+    except ValueError as exc:
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
+        sys.exit(1)
 
     candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds,
                                   include_tomorrow=_relay_accepts_tomorrow(health, max_ttl_seconds))
@@ -708,10 +768,13 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
     try:
         result = _http_post(f"{relay_url}/fetch", {"ids": list(candidates)})
     except ConnectionError as exc:
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
 
     messages = result.get("messages", [])
+    if not isinstance(messages, list):
+        print(f"\n  {RED}✗ Relay returned a malformed 'messages' field{RESET}\n")
+        sys.exit(1)
 
     if not messages:
         print(f"\n  {DIM}No messages found for this identity.{RESET}\n")
@@ -720,12 +783,17 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
     print(f"\n  {DIM}{len(messages)} message(s) found.{RESET}\n")
 
     for idx, msg in enumerate(messages, 1):
+        if not isinstance(msg, dict) or not isinstance(msg.get("sender_pubkey"), str):
+            print(f"  {BOLD}Message {idx}{RESET}")
+            print(f"  {RED}✗ Malformed message skipped{RESET}")
+            print(f"  {'─' * 50}")
+            continue
         ts           = msg.get("timestamp", "unknown time")
-        sender_short = msg.get("sender_pubkey", "")[:24] + "..."
+        sender_short = msg["sender_pubkey"][:24] + "..."
 
         print(f"  {BOLD}Message {idx}{RESET}")
-        print(f"  {DIM}From : {sender_short}{RESET}")
-        print(f"  {DIM}Time : {ts}{RESET}")
+        print(f"  {DIM}From : {_safe_display(sender_short)}{RESET}")
+        print(f"  {DIM}Time : {_safe_display(ts)}{RESET}")
 
         # Verify the sender's signature before trusting any content
         if verify_payload_signature(msg):
@@ -740,10 +808,10 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
         decrypted = False
         try:
             plaintext = decrypt_message(msg, private_key)
-            print(f"  {BOLD}Content :{RESET} {plaintext}")
+            print(f"  {BOLD}Content :{RESET} {_safe_display(plaintext, multiline=True)}")
             decrypted = True
         except Exception as exc:
-            print(f"  {RED}✗ Decryption failed (message may not be addressed to you): {exc}{RESET}")
+            print(f"  {RED}✗ Decryption failed (message may not be addressed to you): {_safe_display(exc)}{RESET}")
 
         # A 4th, explicit status line whenever --delete-after-read is set —
         # a network failure here must never be silent, or the user could be
@@ -759,9 +827,9 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
                 if delete_result.get("status") == "deleted":
                     print(f"  {GREEN}✓ Deleted from relay (propagating across mesh){RESET}")
                 else:
-                    print(f"  {YELLOW}~ Delete not yet confirmed (status: {delete_result.get('status', 'unknown')}){RESET}")
+                    print(f"  {YELLOW}~ Delete not yet confirmed (status: {_safe_display(delete_result.get('status', 'unknown'))}){RESET}")
             except ConnectionError as exc:
-                print(f"  {RED}✗ Delete-after-read failed: {exc}{RESET}")
+                print(f"  {RED}✗ Delete-after-read failed: {_safe_display(exc)}{RESET}")
 
         print(f"  {'─' * 50}")
 
@@ -797,12 +865,12 @@ def cmd_delete(private_key, relay_url: str, target_signature: str):
     my_pubkey_der = base64.b64decode(pubkey_to_b64(private_key.public_key()))
     try:
         health = _http_get(f"{relay_url}/health")
-        max_ttl_seconds = health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK)
+        max_ttl_seconds = _validated_max_ttl(health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK))
         candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds,
                                       include_tomorrow=_relay_accepts_tomorrow(health, max_ttl_seconds))
         inbox = _http_post(f"{relay_url}/fetch", {"ids": list(candidates)}).get("messages", [])
-    except ConnectionError as exc:
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+    except (ConnectionError, ValueError) as exc:
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
     day_key = next((candidates.get(m.get("recipient_id")) for m in inbox
                     if isinstance(m, dict) and m.get("signature") == target_signature), None)
@@ -816,7 +884,7 @@ def cmd_delete(private_key, relay_url: str, target_signature: str):
         result = _http_post(f"{relay_url}/delete", payload)
     except ConnectionError as exc:
         print(f"{RED}failed{RESET}")
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
 
     status = result.get("status")
@@ -829,7 +897,7 @@ def cmd_delete(private_key, relay_url: str, target_signature: str):
               f"owned message yet; it will be purged automatically if and when it arrives{RESET}\n")
     else:
         print(f"{RED}unexpected{RESET}")
-        print(f"\n  {RED}✗ Unexpected response: {result}{RESET}\n")
+        print(f"\n  {RED}✗ Unexpected response: {_safe_display(result)}{RESET}\n")
         sys.exit(1)
 
 

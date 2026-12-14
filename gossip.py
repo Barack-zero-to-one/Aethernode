@@ -160,7 +160,7 @@ def generate_relay_identity(identity_dir: Path, key_passphrase_env: str | None =
         serialization.BestAvailableEncryption(passphrase)
         if passphrase is not None else serialization.NoEncryption()
     )
-    key_path.write_bytes(
+    protocol.write_private_file(key_path,
         key.private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8,
@@ -550,7 +550,9 @@ class GossipHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _read_body(self, content_length: int) -> bytes | None:
-        if content_length == 0:
+        # <= 0, not == 0: rfile.read(-1) would read until EOF with no bound,
+        # bypassing the body-size cap checked by every caller.
+        if content_length <= 0:
             return None
         return self.rfile.read(content_length)
 
@@ -766,6 +768,17 @@ def message_exists(db: sqlite3.Connection, db_lock: threading.Lock, signature: s
         ).fetchone() is not None
 
 
+def _canonical_expires_at(expires_at: str) -> str:
+    """
+    The expires_at column is compared as TEXT against an extended-format UTC
+    "now" (in /fetch and the cleanup sweep). fromisoformat also accepts basic
+    ("20270102T120000Z"), ISO-week and space-separated spellings, which sort
+    wrongly as TEXT, so the column always stores one canonical spelling. The
+    signed payload keeps the sender's original string.
+    """
+    return datetime.fromisoformat(expires_at).astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
 def insert_message_and_maybe_gossip(
     db: sqlite3.Connection,
     db_lock: threading.Lock,
@@ -821,7 +834,7 @@ def insert_message_and_maybe_gossip(
                 "INSERT INTO messages (recipient_id, sender_pubkey, signature, payload, expires_at, received_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (recipient_id, payload["sender_pubkey"], payload["signature"], json.dumps(payload),
-                 payload["expires_at"], received_at),
+                 _canonical_expires_at(payload["expires_at"]), received_at),
             )
             db.commit()
     except sqlite3.IntegrityError:
