@@ -600,6 +600,270 @@ def main() -> int:
     db.close()
     sync_db_path.unlink()
 
+    # ─── 11. Signature base64 malleability ──────────────────────────────────
+    # 'signature' is excluded from the signed canonical form, while dedup
+    # (UNIQUE, message_exists) and tombstones compare the exact string. Any
+    # second spelling that decodes to the same bytes would therefore be a
+    # "new" message to the relay: a deleted message could be resurrected
+    # mesh-wide and one message could fill a recipient's quota.
+    print("\n[11] Signature base64 malleability (one spelling per signature)")
+
+    def signature_variants(sig):
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        variants = {
+            "trailing newline": sig + "\n",
+            "leading '!'": "!" + sig,
+            "space in the middle": sig[:100] + " " + sig[100:],
+            "extra '=' padding": sig + "=",
+            "padding stripped": sig.rstrip("="),
+        }
+        if sig.endswith("==") and not sig.endswith("==="):
+            # The last data char before '==' carries 4 unused padding bits:
+            # flipping one yields a different string with identical bytes.
+            last = sig[-3]
+            flipped = alphabet[alphabet.index(last) ^ 1]
+            variants["non-zero padding bits"] = sig[:-3] + flipped + "=="
+        urlsafe = sig.replace("+", "-").replace("/", "_")
+        if urlsafe != sig:
+            variants["urlsafe alphabet"] = urlsafe
+        return variants
+
+    pub_msg = build_signed_payload(sender_priv, recipient_pub_b64, "malleability target", ttl_seconds=3600)
+    pub_variants = signature_variants(pub_msg["signature"])
+    check("RSA-2048 signature ends with '==' so the padding-bits variant is exercised",
+          "non-zero padding bits" in pub_variants)
+    if "non-zero padding bits" in pub_variants:
+        check("...and that variant decodes (non-strict) to the very same bytes",
+              base64.b64decode(pub_variants["non-zero padding bits"]) == base64.b64decode(pub_msg["signature"]))
+
+    check("canonical signature still accepted by _validate_publish_payload",
+          relay._validate_publish_payload(pub_msg) is None)
+    check("canonical signature still accepted by client.verify_payload_signature",
+          client.verify_payload_signature(pub_msg) is True)
+
+    for label, variant in pub_variants.items():
+        forged = {**pub_msg, "signature": variant}
+        check(f"publish with {label} signature rejected with the exact error",
+              relay._validate_publish_payload(forged) == "Signature verification failed — message rejected")
+        check(f"client rejects {label} signature",
+              client.verify_payload_signature(forged) is False)
+
+    for label, bad in {"empty": "", "None": None, "int": 123, "list": [pub_msg["signature"]]}.items():
+        forged = {**pub_msg, "signature": bad}
+        try:
+            err = relay._validate_publish_payload(forged)
+            client_ok = client.verify_payload_signature(forged)
+            raised = False
+        except Exception:
+            raised = True
+        check(f"{label} signature refused cleanly (no exception)",
+              not raised and err == "Signature verification failed — message rejected" and client_ok is False)
+
+    del_payload_ok = build_delete_payload(recipient_priv, pub_msg["signature"])
+    check("canonical delete signature still accepted", relay._validate_delete_payload(del_payload_ok) is None)
+    for label, variant in signature_variants(del_payload_ok["signature"]).items():
+        forged = {**del_payload_ok, "signature": variant}
+        check(f"delete with {label} signature rejected with the exact error",
+              relay._validate_delete_payload(forged) == "Signature verification failed — delete request rejected")
+
+    # Real effect: a confirmed deletion must not be undone by re-spelling the
+    # signature. Mirrors relay._do_publish's order of gates.
+    mall_db_path = REPO_ROOT / "_smoke_malleability_test.db"
+    if mall_db_path.exists():
+        mall_db_path.unlink()
+    db = relay.init_db(str(mall_db_path))
+    lock = threading.Lock()
+    now = datetime.now(timezone.utc).isoformat()
+
+    def publish_like_relay(payload):
+        sig = payload.get("signature")
+        if isinstance(sig, str) and gossip.message_exists(db, lock, sig):
+            return "duplicate"
+        if relay._validate_publish_payload(payload) is not None:
+            return "rejected"
+        if gossip.resolve_deletion_request(db, lock, payload["signature"], payload["recipient_id"], default_max_ttl):
+            return "discarded"
+        is_new, _, _ = gossip.insert_message_and_maybe_gossip(db, lock, payload, payload["recipient_id"], now, None)
+        return "inserted" if is_new else "duplicate"
+
+    check("original message is published", publish_like_relay(pub_msg) == "inserted")
+    _, did_confirm = gossip.handle_delete_request(db, lock, del_payload_ok, default_max_ttl)
+    check("owner deletion is confirmed", did_confirm is True)
+    check("republishing the canonical signature is discarded by the tombstone",
+          publish_like_relay(pub_msg) == "discarded")
+    for label, variant in pub_variants.items():
+        outcome = publish_like_relay({**pub_msg, "signature": variant})
+        check(f"deleted message NOT resurrected via {label} signature (got {outcome})",
+              outcome in ("rejected", "discarded", "duplicate"))
+    remaining = db.execute("SELECT COUNT(*) FROM messages WHERE recipient_id = ?",
+                           (pub_msg["recipient_id"],)).fetchone()[0]
+    check("no row left for the recipient after the deletion", remaining == 0)
+
+    fresh = build_signed_payload(sender_priv, recipient_pub_b64, "a genuinely new message", ttl_seconds=3600)
+    check("a genuinely new canonical message is still accepted", publish_like_relay(fresh) == "inserted")
+
+    db.close()
+    mall_db_path.unlink()
+
+    # ─── 12. Negative Content-Length must not bypass the body cap ──────────
+    # int("-1") passes the "> max" guard, and rfile.read(-1) then reads until
+    # EOF with no bound at all: an unauthenticated client could stream an
+    # unlimited body into memory on every listener.
+    print("\n[12] Negative Content-Length (body-size cap bypass)")
+    import io
+    import socket
+    import types
+
+    oversized = b"x" * (relay._MAX_BODY_BYTES + 4096)
+    for handler_cls in (relay.RelayHandler, gossip.GossipHandler):
+        name = handler_cls.__name__
+        for length in (-1, -999_999, 0):
+            fake = types.SimpleNamespace(rfile=io.BytesIO(oversized))
+            got = handler_cls._read_body(fake, length)
+            check(f"{name}._read_body({length}) returns None and reads nothing",
+                  got is None and fake.rfile.tell() == 0)
+        fake = types.SimpleNamespace(rfile=io.BytesIO(b'{"a":1}trailing'))
+        check(f"{name}._read_body(7) still reads exactly the declared body",
+              handler_cls._read_body(fake, 7) == b'{"a":1}' and fake.rfile.tell() == 7)
+
+    def raw_exchange(handler_cls, server_attrs, path, content_length, body):
+        """Drive the real handler over a local socketpair and return (status, json)."""
+        client_sock, server_sock = socket.socketpair()
+        client_sock.settimeout(10)
+        server_sock.settimeout(10)
+        head = (f"POST {path} HTTP/1.1\r\nHost: relay\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {content_length}\r\n"
+                f"Connection: close\r\n\r\n").encode()
+
+        def write_request():
+            # In its own thread: socketpair buffers are small on macOS, so a
+            # body larger than the buffer blocks until the handler reads it
+            # (or until the server end closes, when the fixed handler never
+            # reads it at all).
+            try:
+                client_sock.sendall(head + body)
+                client_sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+        writer = threading.Thread(target=write_request, daemon=True)
+        writer.start()
+        try:
+            handler_cls(server_sock, ("", 0), types.SimpleNamespace(**server_attrs))
+            # Read the full response BEFORE closing the server end: closing a
+            # socket with unread request bytes makes Windows send a reset that
+            # would discard the response (a test artifact, not relay behavior).
+            raw = b""
+            while b"\r\n\r\n" not in raw:
+                chunk = client_sock.recv(65536)
+                if not chunk:
+                    raise ConnectionError("handler closed without a response")
+                raw += chunk
+            head_part, body_part = raw.split(b"\r\n\r\n", 1)
+            declared = int([ln.split(b":", 1)[1] for ln in head_part.split(b"\r\n")
+                            if ln.lower().startswith(b"content-length:")][0])
+            while len(body_part) < declared:
+                chunk = client_sock.recv(65536)
+                if not chunk:
+                    break
+                body_part += chunk
+            status = int(head_part.split(b" ", 2)[1])
+            return status, json.loads(body_part[:declared])
+        finally:
+            server_sock.close()
+            writer.join(timeout=10)
+            client_sock.close()
+
+    relay_attrs = {"db": None, "gossip_ctx": None, "client_publish_limiter": None,
+                   "recipient_quota_max_messages": 1, "recipient_quota_max_bytes": 1}
+    gossip_attrs = {"max_body_bytes": relay._MAX_BODY_BYTES}
+    endpoints = [(relay.RelayHandler, relay_attrs, "/publish"),
+                 (relay.RelayHandler, relay_attrs, "/fetch"),
+                 (relay.RelayHandler, relay_attrs, "/delete"),
+                 (gossip.GossipHandler, gossip_attrs, "/gossip/publish"),
+                 (gossip.GossipHandler, gossip_attrs, "/gossip/delete")]
+    for handler_cls, attrs, path in endpoints:
+        for length in ("-1", "-999999", "abc"):
+            try:
+                status, body = raw_exchange(handler_cls, attrs, path, length, oversized)
+            except Exception as exc:
+                status, body = None, {"error": f"exception: {exc!r}"}
+            check(f"{path} with Content-Length {length} -> 400 'Empty request body' (got {status} {body.get('error')})",
+                  status == 400 and body == {"error": "Empty request body"})
+
+    # ─── 13. expires_at stored in one canonical form ────────────────────────
+    # fromisoformat accepts basic ("20270102T120000Z"), ISO-week and
+    # space-separated spellings. The raw string used to be stored and then
+    # compared as TEXT against an extended-format "now", so a basic or week
+    # spelling sorted after every "now" of the same year: the message was
+    # served and never purged for up to a year instead of max_ttl.
+    print("\n[13] expires_at normalization (retention bound)")
+
+    exp = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
+    spellings = {
+        "basic": exp.strftime("%Y%m%dT%H%M%SZ"),
+        "ISO week": exp.strftime("%G-W%V-%uT%H:%M:%SZ"),
+        "space separator": exp.strftime("%Y-%m-%d %H:%M:%S+00:00"),
+        "Z suffix": exp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "+00:00 offset": exp.isoformat(),
+        "with microseconds": exp.replace(microsecond=250000).isoformat(),
+    }
+    canonical_exp = exp.isoformat(timespec="microseconds")
+
+    class _FrozenDatetime(datetime):
+        frozen = None
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.frozen
+
+    exp_db_path = REPO_ROOT / "_smoke_expires_test.db"
+    for label, spelled in spellings.items():
+        if exp_db_path.exists():
+            exp_db_path.unlink()
+        db = relay.init_db(str(exp_db_path))
+        lock = threading.Lock()
+        msg = build_signed_payload(sender_priv, recipient_pub_b64, f"expiry {label}")
+        msg["expires_at"] = spelled
+        msg["signature"] = client.sign_payload({k: v for k, v in msg.items() if k != "signature"}, sender_priv)
+        check(f"{label}: relay accepts the spelling as a valid expiry", relay._validate_publish_payload(msg) is None)
+        gossip.insert_message_and_maybe_gossip(db, lock, msg, msg["recipient_id"], now, None)
+
+        stored = db.execute("SELECT expires_at FROM messages WHERE signature = ?", (msg["signature"],)).fetchone()
+        expected = datetime.fromisoformat(spelled).astimezone(timezone.utc).isoformat(timespec="microseconds")
+        check(f"{label}: stored expires_at is canonical ({stored[0] if stored else None})",
+              stored is not None and stored[0] == expected)
+        check(f"{label}: the signed payload itself is untouched",
+              json.loads(db.execute("SELECT payload FROM messages").fetchone()[0])["expires_at"] == spelled)
+
+        real_exp = datetime.fromisoformat(spelled).astimezone(timezone.utc)
+        before = (real_exp - timedelta(seconds=1)).isoformat()
+        after = (real_exp + timedelta(seconds=1)).isoformat()
+        fetch_sql = "SELECT 1 FROM messages WHERE recipient_id IN (?) AND expires_at > ?"
+        check(f"{label}: /fetch query still serves it one second before expiry",
+              db.execute(fetch_sql, (msg["recipient_id"], before)).fetchone() is not None)
+        check(f"{label}: /fetch query no longer serves it one second after expiry",
+              db.execute(fetch_sql, (msg["recipient_id"], after)).fetchone() is None)
+
+        sweeper = relay._CleanupJob(db=db, db_lock=lock, max_ttl_seconds=default_max_ttl, interval_s=3600)
+        original_datetime = relay.datetime
+        try:
+            relay.datetime = _FrozenDatetime
+            _FrozenDatetime.frozen = real_exp - timedelta(seconds=1)
+            sweeper._run_once()
+            kept = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            _FrozenDatetime.frozen = real_exp + timedelta(seconds=1)
+            sweeper._run_once()
+            left = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        finally:
+            relay.datetime = original_datetime
+        check(f"{label}: cleanup sweep keeps it before expiry and purges it after",
+              kept == 1 and left == 0)
+        db.close()
+    exp_db_path.unlink()
+    check("canonical form used for comparison is extended ISO with microseconds",
+          canonical_exp.endswith(".000000+00:00"))
+
     # ─── 14. Client facing a malicious relay ────────────────────────────────
     # Everything a relay returns is attacker-controlled from the client's
     # point of view: /health's max_ttl_seconds drove an unbounded HMAC loop,

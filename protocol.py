@@ -6,6 +6,8 @@ out of sync. Deliberately pure standard library — relay.py must not gain a
 dependency on client-only libraries (PySocks) by importing this module.
 """
 
+import base64
+import binascii
 import hashlib
 import hmac
 from datetime import datetime, timezone
@@ -26,6 +28,26 @@ _LARGEST_CIPHERTEXT_BYTES = PAD_BUCKETS[-1] + 16  # + AES-GCM authentication tag
 _LARGEST_CIPHERTEXT_B64_BYTES = 4 * ((_LARGEST_CIPHERTEXT_BYTES + 2) // 3)
 _JSON_FIELD_OVERHEAD_BYTES = 1_320
 MAX_PUBLISH_BODY_BYTES = _LARGEST_CIPHERTEXT_B64_BYTES + _JSON_FIELD_OVERHEAD_BYTES
+
+
+def decode_canonical_b64(value) -> bytes:
+    """
+    Decode `value` only if it is the one canonical standard-base64 spelling
+    of its bytes (exactly what base64.b64encode produces). 'signature' is
+    excluded from the signed form but used verbatim for dedup and deletion,
+    so a lenient decode would let anyone re-spell a signature (stray
+    characters, extra padding, non-zero padding bits) and have the relay
+    treat a deleted or already-stored message as new. Raises ValueError.
+    """
+    if not isinstance(value, str):
+        raise ValueError("base64 value must be a string")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except binascii.Error as exc:
+        raise ValueError(f"invalid base64: {exc}") from exc
+    if base64.b64encode(raw).decode() != value:
+        raise ValueError("non-canonical base64 encoding")
+    return raw
 
 
 # ─── Rotating Blind Recipient Identifiers (metadata-hiding) ──────────────────

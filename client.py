@@ -35,7 +35,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from protocol import PAD_BUCKETS, blind_recipient_id, day_bucket
+from protocol import PAD_BUCKETS, blind_recipient_id, day_bucket, decode_canonical_b64
 
 # Every status line below uses ANSI color codes and a few Unicode symbols
 # (checkmarks, crosses). A legacy 8-bit console encoding (cp1252, still the
@@ -345,7 +345,7 @@ def verify_payload_signature(payload: dict) -> bool:
     Returns True if the payload is authentic and unmodified, False otherwise.
     """
     try:
-        sig_bytes  = base64.b64decode(payload["signature"])
+        sig_bytes  = decode_canonical_b64(payload["signature"])
         public_key = b64_to_pubkey(payload["sender_pubkey"])
         canonical  = {k: v for k, v in payload.items() if k != "signature"}
         canonical_bytes = json.dumps(
