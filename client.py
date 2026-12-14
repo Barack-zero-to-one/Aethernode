@@ -17,6 +17,7 @@ Commands:
 
 import argparse
 import base64
+import contextlib
 import getpass
 import hashlib
 import hmac
@@ -648,6 +649,33 @@ def my_address(private_key) -> str:
     return format_address(pub_der, derive_inbox_secret(private_key))
 
 
+def _anim() -> bool:
+    """Animate only on a real terminal (see banner.animated)."""
+    return banner.animated(sys.stdout)
+
+
+@contextlib.contextmanager
+def _step(label: str):
+    """A step of a command: a spinner then a tick on a terminal, the plain
+    "label... done" (or "failed") line anywhere else."""
+    if _anim():
+        spinner = banner.Spinner(sys.stdout, label).start()
+        try:
+            yield
+        except BaseException:
+            spinner.finish(False)
+            raise
+        spinner.finish(True)
+    else:
+        print(f"  {DIM}{label}...{RESET}", end=" ", flush=True)
+        try:
+            yield
+        except BaseException:
+            print(f"{RED}failed{RESET}")
+            raise
+        print(f"{GREEN}done{RESET}")
+
+
 def cmd_register(private_key):
     """
     Display the user's address: public key plus inbox secret. Only people
@@ -662,7 +690,12 @@ def cmd_register(private_key):
     print(f"\n  {DIM}This is your address. Give it only to people you want to hear from,{RESET}")
     print(f"  {DIM}ideally in person (e.g. as a QR code): anyone holding it can write to you.{RESET}")
     print(f"\n  {BOLD}Address:{RESET}")
-    print(f"\n  {GREEN}{address}{RESET}")
+    if _anim():
+        print()
+        banner.reveal(sys.stdout, address, GREEN)
+        print(f"\n  {DIM}Fingerprint : {address_fingerprint(address)}  (compare it in person){RESET}")
+    else:
+        print(f"\n  {GREEN}{address}{RESET}")
     print(f"\n  {DIM}Private key : {PRIV_KEY_FILE}{RESET}")
     print(f"  {DIM}Public key  : {PUB_KEY_FILE}{RESET}\n")
 
@@ -712,31 +745,31 @@ def cmd_send(private_key, relay_url: str, recipient_address: str, message: str, 
         sys.exit(1)
 
     # Step 1: Hybrid encrypt
-    print(f"  {DIM}[1/3] Encrypting  (AES-256-GCM + RSA-OAEP)...{RESET}", end=" ", flush=True)
     try:
-        enc = encrypt_message(wrap_text(message, load_profile_name()), recipient_public_key)
+        with _step("[1/3] Encrypting  (AES-256-GCM + RSA-OAEP)"):
+            enc = encrypt_message(wrap_text(message, load_profile_name()), recipient_public_key)
     except ValueError as exc:
-        print(f"{RED}failed{RESET}")
         print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
-    print(f"{GREEN}done{RESET}")
 
     # Step 2: Build and sign payload
-    print(f"  {DIM}[2/3] Signing     (RSA-PSS + SHA-256)...{RESET}", end=" ", flush=True)
-    payload = _signed_payload(private_key, recipient_pub_der, recipient_secret, enc, ttl_seconds)
-    print(f"{GREEN}done{RESET}")
+    with _step("[2/3] Signing     (RSA-PSS + SHA-256)"):
+        payload = _signed_payload(private_key, recipient_pub_der, recipient_secret, enc, ttl_seconds)
 
     # Step 3: Broadcast to relay
-    print(f"  {DIM}[3/3] Broadcasting to {relay_url}...{RESET}", end=" ", flush=True)
     try:
-        result = _http_post(f"{relay_url}/publish", payload)
-        print(f"{GREEN}done{RESET}")
-        relay_id = _safe_display(result.get("id", "?"))
-        print(f"\n  {GREEN}{BOLD}✓ Message delivered  (relay ID: {relay_id}){RESET}\n")
+        with _step(f"[3/3] Broadcasting to {relay_url}"):
+            result = _http_post(f"{relay_url}/publish", payload)
     except ConnectionError as exc:
-        print(f"{RED}failed{RESET}")
         print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
+    relay_id = _safe_display(result.get("id", "?"))
+    if _anim():
+        print()
+        banner.celebrate(sys.stdout, f"✓ Message delivered  (relay ID: {relay_id})")
+        print()
+    else:
+        print(f"\n  {GREEN}{BOLD}✓ Message delivered  (relay ID: {relay_id}){RESET}\n")
 
 
 # ─── Command: fetch ───────────────────────────────────────────────────────────
@@ -796,12 +829,20 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
               f"relay and its trusted peers for every message deleted this run — see README "
               f"§ Data Retention.{RESET}")
 
+    anim = _anim()
+    spinner = banner.Spinner(sys.stdout, "Scanning your inbox").start() if anim else None
     try:
         messages, candidates = _fetch_inbox(private_key, relay_url)
     except (ConnectionError, ValueError) as exc:
+        if spinner:
+            spinner.finish(False)
         print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
+    if spinner:
+        spinner.finish(True)
     names = _contact_names_by_pubkey()
+    bar = banner.card_side(sys.stdout) if anim else ""
+    end_line = banner.card_bottom(sys.stdout) if anim else f"  {'─' * 50}"
 
     if not messages:
         print(f"\n  {DIM}No messages found for this identity.{RESET}\n")
@@ -818,17 +859,17 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
         ts           = msg.get("timestamp", "unknown time")
         sender_pubkey = msg.get("sender_pubkey", "")
         contact = names.get(sender_pubkey)
-        print(f"  {BOLD}Message {idx}{RESET}")
-        print(f"  {DIM}Time : {_safe_display(ts)}{RESET}")
+        print(banner.card_top(sys.stdout, f"Message {idx}") if anim else f"  {BOLD}Message {idx}{RESET}")
+        print(f"  {bar}{DIM}Time : {_safe_display(ts)}{RESET}")
 
         # Verify the sender's signature before trusting any content
         if verify_payload_signature(msg):
-            print(f"  {GREEN}{BOLD}✓ Signature verified — message is authentic and unmodified{RESET}")
+            print(f"  {bar}{GREEN}{BOLD}✓ Signature verified — message is authentic and unmodified{RESET}")
         else:
-            print(f"  {DIM}From : {_safe_display(contact or f'unknown ({str(sender_pubkey)[:24]}...)')}{RESET}")
-            print(f"  {RED}{BOLD}✗ Signature INVALID — possible forgery or relay tampering{RESET}")
-            print(f"  {RED}  Refusing to decrypt untrusted message.{RESET}")
-            print(f"  {'─' * 50}")
+            print(f"  {bar}{DIM}From : {_safe_display(contact or f'unknown ({str(sender_pubkey)[:24]}...)')}{RESET}")
+            print(f"  {bar}{RED}{BOLD}✗ Signature INVALID — possible forgery or relay tampering{RESET}")
+            print(f"  {bar}{RED}  Refusing to decrypt untrusted message.{RESET}")
+            print(end_line)
             continue
 
         # Decrypt using our private key
@@ -837,8 +878,8 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
             text, claimed = unwrap_text(decrypt_message(msg, private_key))
             decrypted = True
         except Exception as exc:
-            print(f"  {DIM}From : {_safe_display(contact or f'unknown ({str(sender_pubkey)[:24]}...)')}{RESET}")
-            print(f"  {RED}✗ Decryption failed (message may not be addressed to you): {_safe_display(exc)}{RESET}")
+            print(f"  {bar}{DIM}From : {_safe_display(contact or f'unknown ({str(sender_pubkey)[:24]}...)')}{RESET}")
+            print(f"  {bar}{RED}✗ Decryption failed (message may not be addressed to you): {_safe_display(exc)}{RESET}")
         if decrypted:
             # A chosen name never hides who signed: a saved contact keeps its
             # saved name beside it, a stranger's name is marked unverified.
@@ -851,28 +892,31 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
                 sender_label = f"{claimed} (unverified, unknown key {str(sender_pubkey)[:24]}...)"
             else:
                 sender_label = f"unknown ({str(sender_pubkey)[:24]}...)"
-            print(f"  {DIM}From : {_safe_display(sender_label)}{RESET}")
-            print(f"  {BOLD}Content :{RESET} {_safe_display(text, multiline=True)}")
+            print(f"  {bar}{DIM}From : {_safe_display(sender_label)}{RESET}")
+            if anim:
+                banner.typewrite(sys.stdout, f"  {bar}{BOLD}Content :{RESET} ", _safe_display(text, multiline=True))
+            else:
+                print(f"  {bar}{BOLD}Content :{RESET} {_safe_display(text, multiline=True)}")
 
         # A 4th, explicit status line whenever --delete-after-read is set —
         # a network failure here must never be silent, or the user could be
         # left believing sanitization happened when it didn't.
         day_key = candidates.get(msg.get("recipient_id"))
         if delete_after_read and decrypted and day_key is None:
-            print(f"  {YELLOW}~ Not deleted: this message is not addressed to one of your current inbox ids{RESET}")
+            print(f"  {bar}{YELLOW}~ Not deleted: this message is not addressed to one of your current inbox ids{RESET}")
         elif delete_after_read and decrypted:
             target_signature = msg.get("signature", "")
             try:
                 delete_result = _http_post(f"{relay_url}/delete",
                                            _build_delete_payload(private_key, target_signature, day_key))
                 if delete_result.get("status") == "deleted":
-                    print(f"  {GREEN}✓ Deleted from relay (propagating across mesh){RESET}")
+                    print(f"  {bar}{GREEN}✓ Deleted from relay (propagating across mesh){RESET}")
                 else:
-                    print(f"  {YELLOW}~ Delete not yet confirmed (status: {_safe_display(delete_result.get('status', 'unknown'))}){RESET}")
+                    print(f"  {bar}{YELLOW}~ Delete not yet confirmed (status: {_safe_display(delete_result.get('status', 'unknown'))}){RESET}")
             except ConnectionError as exc:
-                print(f"  {RED}✗ Delete-after-read failed: {_safe_display(exc)}{RESET}")
+                print(f"  {bar}{RED}✗ Delete-after-read failed: {_safe_display(exc)}{RESET}")
 
-        print(f"  {'─' * 50}")
+        print(end_line)
 
     print()
 
@@ -967,8 +1011,15 @@ def cmd_add(private_key, name: str, address: str, replace: bool = False):
         print(f"\n  {RED}✗ A contact named '{name}' already exists (use --replace to change it){RESET}\n")
         sys.exit(1)
     contacts[name] = address
-    _write_json_file(_contacts_file(), {"version": 1, "contacts": contacts})
-    print(f"\n  {GREEN}✓ Contact '{name}' saved{RESET}  {DIM}fingerprint {address_fingerprint(address)}{RESET}")
+    if _anim():
+        print()
+        with _step("Saving contact"):
+            _write_json_file(_contacts_file(), {"version": 1, "contacts": contacts})
+        banner.celebrate(sys.stdout, f"✓ Contact '{name}' saved")
+        print(f"  {DIM}fingerprint {address_fingerprint(address)}{RESET}")
+    else:
+        _write_json_file(_contacts_file(), {"version": 1, "contacts": contacts})
+        print(f"\n  {GREEN}✓ Contact '{name}' saved{RESET}  {DIM}fingerprint {address_fingerprint(address)}{RESET}")
     print(f"  {DIM}Compare this fingerprint with {name} in person. Then: python client.py chat {name}{RESET}\n")
 
 
@@ -984,10 +1035,16 @@ def cmd_contacts(private_key):
     if not contacts:
         print(f"  {DIM}No contacts yet. Add one with: python client.py add <name> <address>{RESET}\n")
         return
+    rows = []
     for name in sorted(contacts):
         chosen = load_peer_name(base64.b64encode(parse_address(contacts[name])[0]).decode())
         label = f"{name} ({chosen})" if chosen else name
-        print(f"  {BOLD}{_safe_display(label):<32}{RESET} {DIM}{address_fingerprint(contacts[name])}{RESET}")
+        rows.append((_safe_display(label), address_fingerprint(contacts[name])))
+    if _anim():
+        banner.table(sys.stdout, rows)
+    else:
+        for label, fingerprint in rows:
+            print(f"  {BOLD}{label:<32}{RESET} {DIM}{fingerprint}{RESET}")
     print()
 
 
@@ -1160,10 +1217,45 @@ class _ChatSession:
         self.me = load_profile_name()
         self.peer = load_peer_name(self.contact_pubkey_b64)
         self.on_peer_name = None  # called with a newly chosen name (the header updates its title)
+        self.anim = _anim()
+        self.spinner = None  # the "sending" spinner, redrawn after any line printed meanwhile
+        self.erase_echo = False  # set by cmd_chat when a person types at a real console
 
     def say(self, line: str) -> None:
         with self.lock:
+            if self.spinner:
+                sys.stdout.write("\r\x1b[2K")
             print(line, flush=True)
+            if self.spinner:
+                self.spinner.draw()
+
+    def _incoming(self, who: str, text: str, ts) -> None:
+        if not self.anim:
+            self.say(f"  {CYAN}{who} >{RESET} {text}")
+            return
+        try:
+            when = datetime.fromisoformat(str(ts)).astimezone().strftime("%H:%M")
+        except (ValueError, OverflowError):
+            when = ""
+        with self.lock:
+            if self.spinner:
+                sys.stdout.write("\r\x1b[2K")
+            banner.typewrite(sys.stdout, f"  {CYAN}▌{RESET} {CYAN}{BOLD}{who} > {RESET}", text,
+                             f"  {DIM}{when}{RESET}" if when else "", seconds=0.25)
+            if self.spinner:
+                self.spinner.draw()
+
+    def _mine(self, text: str) -> None:
+        line = f"{self.me or 'me'} > {text}"
+        if not self.anim:
+            self.say(f"  {GREEN}{_safe_display(self.me or 'me')} >{RESET} {text}")
+            return
+        cols = banner.terminal_size().columns
+        if "\n" in text or len(line) + 6 > cols:
+            self.say(f"  {GREEN}▐ {line}{RESET} {DIM}✓{RESET}")
+            return
+        pad = " " * max(2, cols - 1 - len(line) - 4)
+        self.say(f"{pad}{GREEN}{line}{RESET} {DIM}✓{RESET} {GREEN}▐{RESET}")
 
     def refresh(self) -> None:
         try:
@@ -1198,7 +1290,8 @@ class _ChatSession:
                 _remember_peer_name(sender, claimed)
                 if self.on_peer_name:
                     self.on_peer_name(claimed)
-            self.say(f"  {CYAN}{_safe_display(self.peer or self.name)} >{RESET} {_safe_display(text, multiline=True)}")
+            self._incoming(_safe_display(self.peer or self.name), _safe_display(text, multiline=True),
+                           msg.get("timestamp"))
         for who, count in sorted(others.items()):
             label = who if who else "an unknown sender"
             hint = f"python client.py chat {who}" if who else "python client.py fetch"
@@ -1206,13 +1299,28 @@ class _ChatSession:
                      f"  {DIM}({hint}){RESET}")
 
     def send(self, text: str) -> None:
+        spinner = None
+        if self.anim:
+            with self.lock:
+                if self.erase_echo:  # replace the line the terminal echoed with the bubble
+                    cols = max(banner.terminal_size().columns, 20)
+                    # cursor-up (A) stops at the scroll region's top, so it can never reach the header
+                    sys.stdout.write(f"\x1b[{-(-max(len(text), 1) // cols)}A\r\x1b[J")
+                spinner = banner.Spinner(sys.stdout, "sending…", lock=self.lock, min_seconds=0.2)
+            self.spinner = spinner.start()
         try:
             payload = build_message_payload(self.private_key, self.address, text, sender_name=self.me)
             _http_post(f"{self.relay_url}/publish", payload)
         except (ValueError, ConnectionError) as exc:
+            if spinner:
+                self.spinner = None
+                spinner.finish(False, clear=True)
             self.say(f"  {RED}✗ not sent: {_safe_display(exc)}{RESET}")
             return
-        self.say(f"  {GREEN}{_safe_display(self.me or 'me')} >{RESET} {_safe_display(text, multiline=True)}")
+        if spinner:
+            self.spinner = None
+            spinner.finish(True, clear=True)
+        self._mine(_safe_display(text, multiline=True))
 
 
 def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds=None,
@@ -1242,6 +1350,7 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
     show_banner(sleep=sleep, manifesto=first, name=load_profile_name(), short_line=not first)
     _mark_intro_seen()
     session = _ChatSession(private_key, relay_url, name, contacts[name])
+    session.erase_echo = input_fn is input and _interactive()
     # On a large enough terminal the coin keeps spinning in a header pinned
     # above the chat; it prints under the same lock as the chat itself.
     shown = _safe_display(session.peer or name)

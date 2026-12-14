@@ -2286,6 +2286,185 @@ def main() -> int:
             client._KEY_DIR = original_key_dir
             shutil.rmtree(names_home, ignore_errors=True)
 
+    # ─── 23. Motion everywhere, on a real terminal only ──────────────────
+    # send, fetch, chat, register, add and contacts animate on a terminal
+    # (spinners, cards, typing, a decoded address, a table drawn row by
+    # row). Anywhere else the output is the plain text it always was.
+    print("\n[23] Animated commands")
+    has_motion = all(hasattr(banner, n) for n in ("Spinner", "celebrate", "reveal", "typewrite", "table", "animated"))
+    check("motion API exists (Spinner, celebrate, reveal, typewrite, table, animated)", has_motion)
+    if has_motion:
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        SPIN = set("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+        motion_home = Path(tempfile_mod.mkdtemp(prefix="aether-motion-"))
+        saved = (client._KEY_DIR, banner.terminal_size, client.show_banner)
+        client._KEY_DIR = motion_home
+        banner.terminal_size = lambda: os.terminal_size((100, 40))
+        client.show_banner = lambda *a, **k: None  # the intro has its own tests in [21]
+        alice_priv, bob_priv = sender_priv, recipient_priv
+        alice_address, bob_address_m = client.my_address(alice_priv), client.my_address(bob_priv)
+        store = []
+
+        def relay_post(url, body):
+            if url.endswith("/publish"):
+                store.append(body)
+                return {"status": "ok", "id": len(store)}
+            if url.endswith("/fetch"):
+                wanted = set(body["ids"])
+                return {"messages": [m for m in store if m.get("recipient_id") in wanted]}
+            raise AssertionError(url)
+
+        def relay_get(url):
+            return {"max_ttl_seconds": default_max_ttl}
+
+        def run_tty(fn, *args, stream=None, env=None):
+            stream = stream if stream is not None else Tty()
+            keep = {k: os.environ.pop(k, None) for k in ("NO_COLOR", "AETHER_NO_ANIMATION")}
+            os.environ.update(env or {})
+            original_get, original_post = client._http_get, client._http_post
+            client._http_get, client._http_post = relay_get, relay_post
+            code, error, t0 = 0, None, time.monotonic()
+            try:
+                with contextlib.redirect_stdout(stream):
+                    fn(*args)
+            except SystemExit as exc:
+                code = exc.code
+            except Exception as exc:  # noqa: BLE001 -- reported as a failed check
+                error = f"{type(exc).__name__}: {exc}"
+            finally:
+                client._http_get, client._http_post = original_get, original_post
+                for k in ("NO_COLOR", "AETHER_NO_ANIMATION"):
+                    os.environ.pop(k, None)
+                    if keep[k] is not None:
+                        os.environ[k] = keep[k]
+            return stream.getvalue(), code, error, time.monotonic() - t0
+
+        def screen(raw, cols=100, rows=60):
+            try:
+                import pyte
+            except ImportError:
+                return None
+            sc = pyte.Screen(cols, rows)
+            sc.set_mode(pyte.modes.LNM)
+            pyte.Stream(sc).feed(raw)
+            return "\n".join(r.rstrip() for r in sc.display)
+
+        try:
+            config_path = motion_home / "config.json"
+            config_path.write_text(json.dumps({"name": "Jean", "relay": fake_onion}), encoding="utf-8")
+
+            # ── send ──
+            out, code, error, took = run_tty(client.cmd_send, alice_priv, fake_onion, bob_address_m, "hello")
+            check(f"send on a terminal: spinners, three ticks, a celebrated delivery ({error or code}, {took:.2f}s)",
+                  error is None and code in (0, None) and SPIN & set(out) and out.count("✓") >= 4
+                  and "\r" in out and "Message delivered" in out and took < 2.0)
+            for label, stream_, env_ in (("not a terminal", io.StringIO(), {}),
+                                         ("NO_COLOR", Tty(), {"NO_COLOR": "1"}),
+                                         ("AETHER_NO_ANIMATION", Tty(), {"AETHER_NO_ANIMATION": "1"})):
+                out, code, error, took = run_tty(client.cmd_send, alice_priv, fake_onion, bob_address_m, "hi",
+                                                 stream=stream_, env=env_)
+                check(f"send, {label}: the plain steps as before, no spinner",
+                      "[1/3] Encrypting  (AES-256-GCM + RSA-OAEP)..." in out and "done" in out
+                      and not SPIN & set(out) and "\r" not in out and took < 1.0)
+            out, code, error, took = run_tty(client.cmd_send, alice_priv, fake_onion, "aether1:bad", "x")
+            check("send with a bad address still fails cleanly on a terminal", code == 1 and "✗" in out)
+
+            # ── add / contacts ──
+            out, code, error, took = run_tty(client.cmd_add, alice_priv, "bob", bob_address_m, False)
+            check(f"add on a terminal: a spinner, then the saved line with a spark ({error or code})",
+                  error is None and SPIN & set(out) and "Contact 'bob' saved" in out and "₿" in out and took < 2.0)
+            out, code, error, took = run_tty(client.cmd_add, alice_priv, "carol", client.my_address(attacker_priv),
+                                             False, stream=io.StringIO())
+            check("add, not a terminal: unchanged", "✓ Contact 'carol' saved" in out and not SPIN & set(out))
+            out, code, error, took = run_tty(client.cmd_contacts, alice_priv)
+            fp = client.address_fingerprint(bob_address_m)
+            check(f"contacts on a terminal: a framed table drawn row by row ({error or code})",
+                  error is None and "╭" in out and "┬" in out and "╰" in out and fp in out and "bob" in out
+                  and "carol" in out and bob_address_m not in out and took < 2.0)
+            rendered = screen(out)
+            if rendered is not None:
+                check("contacts table renders as aligned rows",
+                      any("│ bob" in ln and fp in ln for ln in rendered.split("\n")))
+            out, code, error, took = run_tty(client.cmd_contacts, alice_priv, stream=io.StringIO())
+            check("contacts, not a terminal: unchanged", "╭" not in out and fp in out)
+
+            # ── fetch ──
+            store.append(build_signed_payload(bob_priv, alice_address, client.wrap_text("salut Jean", "Marie")))
+            store.append(build_signed_payload(bob_priv, alice_address,
+                                              client.wrap_text("evil\x1b]0;pwned\x07 ‮x", "Ma\x1b[2Jrie")))
+            out, code, error, took = run_tty(client.cmd_fetch, alice_priv, fake_onion)
+            check(f"fetch on a terminal: a spinner while scanning, each message in a card ({error or code})",
+                  error is None and SPIN & set(out) and out.count("╭─ Message") == 2 and out.count("╰") >= 2
+                  and "salut Jean" in out and took < 3.0)
+            check("fetch on a terminal never prints raw control text from the network",
+                  "\x1b]0;" not in out and "\x07" not in out and "‮" not in out and "\x1b[2Jrie" not in out)
+            rendered = screen(out)
+            if rendered is not None:
+                check("fetch card renders: title, sender, content on their own lines",
+                      "╭─ Message 1" in rendered and "From : Marie (bob)" in rendered
+                      and "Content : salut Jean" in rendered)
+            out, code, error, took = run_tty(client.cmd_fetch, alice_priv, fake_onion, stream=io.StringIO())
+            check("fetch, not a terminal: unchanged", "Message 1" in out and "╭" not in out and not SPIN & set(out))
+
+            # ── register ──
+            out, code, error, took = run_tty(client.cmd_register, alice_priv)
+            check(f"register on a terminal decodes the address in place, then shows it whole ({error or code})",
+                  error is None and out.count("\x1b8") >= 8 and alice_address in out
+                  and client.address_fingerprint(alice_address) in out and took < 2.0)
+            rendered = screen(out, rows=80)
+            if rendered is not None:
+                check("the decoded address ends intact on screen",
+                      alice_address in rendered.replace("\n", ""))
+            out, code, error, took = run_tty(client.cmd_register, alice_priv, stream=io.StringIO())
+            check("register, not a terminal: the address once, no decoding", out.count(alice_address) == 1
+                  and "\x1b8" not in out)
+
+            # ── chat ──
+            store[:] = [build_signed_payload(bob_priv, alice_address, client.wrap_text("salut Jean", "Marie"))]
+
+            def lines(*steps):
+                it = iter(steps)
+                return lambda prompt="": next(it)
+
+            chat = functools.partial(client.cmd_chat, input_fn=lines("bonjour Marie", "/q"), poll_seconds=3600,
+                                     sleep=lambda s: None, header_tick=0.05)
+            banner.terminal_size = lambda: os.terminal_size((100, 20))  # too small for the header: plain lines
+            out, code, error, took = run_tty(chat, alice_priv, "bob", None)
+            check(f"chat on a terminal: the contact's message typed in a bubble ({error or code})",
+                  error is None and "▌" in out and "Marie > " in out and "salut Jean" in out)
+            check("chat on a terminal: your line right-aligned with a tick, after a spinner",
+                  "Jean > bonjour Marie" in out and "▐" in out and SPIN & set(out))
+            rendered = screen(out, rows=20)
+            if rendered is not None:
+                mine = [ln for ln in rendered.split("\n") if "Jean > bonjour Marie" in ln]
+                check("your bubble sits on the right of the screen",
+                      len(mine) == 1 and mine[0].index("Jean >") > 30)
+            class TtyIn(io.StringIO):
+                def isatty(self):
+                    return True  # e.g. stdin on NUL under Windows claims to be a console
+
+            original_stdin = sys.stdin
+            sys.stdin = TtyIn()
+            try:
+                scripted = functools.partial(client.cmd_chat, input_fn=lines("bonjour encore", "/q"),
+                                             poll_seconds=3600, sleep=lambda s: None, header_tick=0.05)
+                out, code, error, took = run_tty(scripted, alice_priv, "bob", None)
+            finally:
+                sys.stdin = original_stdin
+            check("scripted input never erases screen lines, even when stdin claims a terminal",
+                  error is None and "\x1b[J" not in out and not re.search(r"\x1b\[[0-9]+[AF]", out))
+            chat = functools.partial(client.cmd_chat, input_fn=lines("/q"), poll_seconds=3600,
+                                     sleep=lambda s: None, header_tick=0.05)
+            out, code, error, took = run_tty(chat, alice_priv, "bob", None, stream=io.StringIO())
+            check("chat, not a terminal: unchanged lines", "Marie > salut Jean" in strip_own_codes(out) and "▌" not in out
+                  and not SPIN & set(out))
+        finally:
+            client._KEY_DIR, banner.terminal_size, client.show_banner = saved
+            shutil.rmtree(motion_home, ignore_errors=True)
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:
