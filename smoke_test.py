@@ -1880,6 +1880,7 @@ def main() -> int:
             original_stdin = sys.stdin
             sys.stdin = TtyIn()
             try:
+                (motion_home / "seen.json").unlink(missing_ok=True)
                 scripted = functools.partial(client.cmd_chat, input_fn=lines("bonjour encore", "/q"),
                                              poll_seconds=3600, sleep=lambda s: None, header_tick=0.05)
                 out, code, error, took = run_tty(scripted, alice_priv, "bob", None)
@@ -1889,12 +1890,108 @@ def main() -> int:
                   error is None and "\x1b[J" not in out and not re.search(r"\x1b\[[0-9]+[AF]", out))
             chat = functools.partial(client.cmd_chat, input_fn=lines("/q"), poll_seconds=3600,
                                      sleep=lambda s: None, header_tick=0.05)
+            (motion_home / "seen.json").unlink(missing_ok=True)  # [24] covers what was already shown
             out, code, error, took = run_tty(chat, alice_priv, "bob", None, stream=io.StringIO())
             check("chat, not a terminal: unchanged lines", "Marie > salut Jean" in strip_own_codes(out) and "▌" not in out
                   and not SPIN & set(out))
         finally:
             client._KEY_DIR, banner.terminal_size, client.show_banner = saved
             shutil.rmtree(motion_home, ignore_errors=True)
+
+    # ─── 24. The chat shows only new messages; /history shows earlier ones ─
+    # What was already shown is remembered locally (hashes of signatures
+    # only), so reopening the chat does not replay the relay's 7 days.
+    # Nothing is deleted on the relay, so the public key is never revealed.
+    print("\n[24] Chat remembers what it already showed")
+    seen_home = Path(tempfile_mod.mkdtemp(prefix="aether-seen-"))
+    original_key_dir = client._KEY_DIR
+    client._KEY_DIR = seen_home
+    alice_priv, bob_priv, carol_priv = sender_priv, recipient_priv, attacker_priv
+    alice_address = client.my_address(alice_priv)
+    try:
+        run_cli(client.cmd_add, alice_priv, "bob", client.my_address(bob_priv), False)
+        run_cli(client.cmd_add, alice_priv, "carol", client.my_address(carol_priv), False)
+        run_cli(client.cmd_set_relay, fake_onion)
+        config = json.loads((seen_home / "config.json").read_text(encoding="utf-8"))
+        config["name"] = "Jean"
+        (seen_home / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        store, deletes = [], []
+
+        def relay_post(url, body):
+            if url.endswith("/publish"):
+                store.append(body)
+                return {"status": "ok", "id": len(store)}
+            if url.endswith("/fetch"):
+                wanted = set(body["ids"])
+                return {"messages": [m for m in store if m.get("recipient_id") in wanted]}
+            if url.endswith("/delete"):
+                deletes.append(body)
+                return {"status": "deleted"}
+            raise AssertionError(url)
+
+        def relay_get(url):
+            return {"max_ttl_seconds": default_max_ttl}
+
+        def chat_with(contact, *steps):
+            it = iter(steps)
+            fn = functools.partial(client.cmd_chat, input_fn=lambda prompt="": next(it), poll_seconds=3600)
+            code, out, error = run_cli(fn, alice_priv, contact, None, http_get=relay_get, http_post=relay_post)
+            return strip_own_codes(out), error
+
+        store.append(build_signed_payload(bob_priv, alice_address, client.wrap_text("premier message", "Marie")))
+        store.append(build_signed_payload(bob_priv, alice_address, client.wrap_text("second message", "Marie")))
+        store.append(build_signed_payload(carol_priv, alice_address, "message de carol"))
+        out, error = chat_with("bob", "/q")
+        check(f"first chat shows the contact's messages ({error})",
+              error is None and "premier message" in out and "second message" in out
+              and "earlier message" not in out)
+        check("another contact's message is announced, not shown", "1 new message from carol" in out
+              and "message de carol" not in out)
+
+        out, error = chat_with("bob", "/q")
+        check(f"reopening the chat shows nothing already seen ({error})",
+              error is None and "premier message" not in out and "second message" not in out)
+        check("it says how many earlier messages are kept aside",
+              "2 earlier messages. Type /history to show them." in out)
+
+        out, error = chat_with("bob", "/history", "/q")
+        check("/history shows the earlier messages, once each",
+              out.count("premier message") == 1 and out.count("second message") == 1 and "earlier messages" in out)
+
+        store.append(build_signed_payload(bob_priv, alice_address, client.wrap_text("tout nouveau", "Marie")))
+        out, error = chat_with("bob", "/q")
+        check("a message that arrived since is shown, the old ones are not",
+              "tout nouveau" in out and "premier message" not in out)
+
+        out, error = chat_with("carol", "/q")
+        check("the other contact's message shows in that contact's chat", "message de carol" in out)
+
+        raw = (seen_home / "seen.json").read_text(encoding="utf-8")
+        check("seen.json holds no text, raw signature or name",
+              all(w not in raw for w in ("premier", "message", "Marie", "Jean"))
+              and all(m["signature"] not in raw and m["signature"][:40] not in raw for m in store))
+        if os.name == "posix":
+            check("seen.json is owner-only", (seen_home / "seen.json").stat().st_mode & 0o777 == 0o600)
+
+        data = json.loads(raw)
+        data["seen"]["0" * 32] = "2000-01-01T00:00:00+00:00"
+        (seen_home / "seen.json").write_text(json.dumps(data), encoding="utf-8")
+        chat_with("bob", "/q")
+        check("expired entries are pruned",
+              "0" * 32 not in json.loads((seen_home / "seen.json").read_text(encoding="utf-8"))["seen"])
+
+        (seen_home / "seen.json").write_text("{not json", encoding="utf-8")
+        out, error = chat_with("bob", "/q")
+        check(f"a corrupt seen.json does not break the chat ({error})",
+              error is None and "premier message" in out)
+
+        store[:] = []
+        out, error = chat_with("bob", "/history", "/q")
+        check("/history with nothing earlier says so", "No earlier messages." in out)
+        check("the relay is never asked to delete anything", deletes == [])
+    finally:
+        client._KEY_DIR = original_key_dir
+        shutil.rmtree(seen_home, ignore_errors=True)
 
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")

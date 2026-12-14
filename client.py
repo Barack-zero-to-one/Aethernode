@@ -919,6 +919,50 @@ def _write_json_file(path: Path, data: dict) -> None:
     write_private_file(path, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode())
 
 
+_SEEN_LIMIT = 5000
+
+
+def _seen_file() -> Path:
+    return _KEY_DIR / "seen.json"
+
+
+def _seen_key(signature: str) -> str:
+    """What seen.json stores for a message: a hash of its signature, never
+    the signature itself or anything of its content."""
+    return hashlib.sha256(signature.encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def load_seen() -> dict:
+    """{hash: expires_at} of messages the chat already showed; an unreadable
+    file counts as empty (the chat then shows them again, nothing worse)."""
+    try:
+        seen = _read_json_file(_seen_file()).get("seen")
+    except ValueError:
+        return {}
+    if not isinstance(seen, dict):
+        return {}
+    return {k: v for k, v in seen.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def save_seen(seen: dict) -> None:
+    """Keep entries not yet expired (the relay drops those messages anyway),
+    at most _SEEN_LIMIT of them, the latest to expire first."""
+    now = datetime.now(timezone.utc)
+
+    def expiry(value):
+        try:
+            when = datetime.fromisoformat(value)
+            return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return now + timedelta(days=30)
+
+    alive = sorted(((k, v) for k, v in seen.items() if expiry(v) > now), key=lambda kv: expiry(kv[1]), reverse=True)
+    try:
+        _write_json_file(_seen_file(), {"version": 1, "seen": dict(alive[:_SEEN_LIMIT])})
+    except OSError:
+        pass
+
+
 def load_contacts() -> dict:
     """{name: address} of saved contacts; entries that no longer parse are skipped."""
     contacts = _read_json_file(_contacts_file()).get("contacts", {})
@@ -1182,6 +1226,9 @@ class _ChatSession:
         self.on_peer_name = None  # called with a newly chosen name (the header updates its title)
         self.anim = _anim()
         self.spinner = None  # the "sending" spinner, redrawn after any line printed meanwhile
+        self.shown_before = load_seen()  # hashes of messages shown in earlier chats
+        self.earlier = []  # (who, text, timestamp) kept aside on opening, shown by /history
+        self.first_refresh = True
         self.erase_echo = False  # set by cmd_chat when a person types at a real console
 
     def say(self, line: str) -> None:
@@ -1191,6 +1238,16 @@ class _ChatSession:
             print(line, flush=True)
             if self.spinner:
                 self.spinner.draw()
+
+    def history(self) -> None:
+        """Show the messages kept aside when the chat opened."""
+        if not self.earlier:
+            self.say(f"  {DIM}No earlier messages.{RESET}")
+            return
+        self.say(f"  {DIM}── earlier messages ──{RESET}")
+        for text, ts in self.earlier:
+            self._incoming(_safe_display(self.peer or self.name), _safe_display(text, multiline=True), ts)
+        self.say(f"  {DIM}── end of earlier messages ──{RESET}")
 
     def _incoming(self, who: str, text: str, ts) -> None:
         if not self.anim:
@@ -1236,6 +1293,8 @@ class _ChatSession:
                     continue
                 self.seen.add(sig)
                 fresh.append(msg)
+        first, self.first_refresh = self.first_refresh, False
+        newly_seen = {}
         for msg in fresh:
             try:
                 if not verify_payload_signature(msg):
@@ -1253,8 +1312,20 @@ class _ChatSession:
                 _remember_peer_name(sender, claimed)
                 if self.on_peer_name:
                     self.on_peer_name(claimed)
+            key = _seen_key(msg["signature"])
+            if key in self.shown_before:
+                self.earlier.append((text, msg.get("timestamp")))
+                continue
+            newly_seen[key] = str(msg.get("expires_at") or "")
             self._incoming(_safe_display(self.peer or self.name), _safe_display(text, multiline=True),
                            msg.get("timestamp"))
+        if newly_seen or (first and self.shown_before):  # also prunes expired entries
+            self.shown_before.update(newly_seen)
+            save_seen(self.shown_before)
+        if first and self.earlier:
+            count = len(self.earlier)
+            self.say(f"  {DIM}~ {count} earlier message{'s' if count > 1 else ''}. "
+                     f"Type /history to show them.{RESET}")
         for who, count in sorted(others.items()):
             label = who if who else "an unknown sender"
             hint = f"python client.py chat {who}" if who else "python client.py fetch"
@@ -1322,7 +1393,7 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
         session.on_peer_name = lambda chosen: setattr(header, "title", f"Chat with {_safe_display(chosen)}")
     else:
         print(f"{BOLD}{CYAN}  AetherNode — Chat with {shown}{RESET}")
-        print(f"  {DIM}Type a message and press Enter. Empty line: refresh. /q: quit.{RESET}")
+        print(f"  {DIM}Type a message and press Enter. Empty line: refresh. /history: earlier. /q: quit.{RESET}")
         print(f"  {'─' * 50}")
     session.refresh()
 
@@ -1343,6 +1414,9 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
             line = line.strip()
             if line in ("/q", "/quit", "/exit"):
                 break
+            if line == "/history":
+                session.history()
+                continue
             if line:
                 session.send(line)
             session.refresh()
