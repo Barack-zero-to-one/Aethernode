@@ -92,11 +92,12 @@ _MAX_TTL_SECONDS = DEFAULT_MAX_TTL_SECONDS
 # whatever that fixed number covers (--max-ttl has no upper bound in
 # argparse). Instead this is computed in main() from the same formula
 # client.py's _candidate_inbox use
-# (ceil(max_ttl_seconds/86400) + 1-day buffer + 1 for today), so it can
+# (ceil(max_ttl_seconds/86400) + 1-day buffer + 1 for today + 1 for
+# tomorrow, for senders whose clock already passed 00:00 UTC), so it can
 # never fall out of sync with the actual lookback window regardless of how
 # --max-ttl is configured. Read-only after main() sets it; a conservative
 # default here only matters for pure-logic testing that never calls main().
-_MAX_FETCH_IDS = -(-DEFAULT_MAX_TTL_SECONDS // 86400) + 2
+_MAX_FETCH_IDS = -(-DEFAULT_MAX_TTL_SECONDS // 86400) + 3
 
 DEFAULT_CLEANUP_INTERVAL_SECONDS = 5 * 60
 DEFAULT_RECIPIENT_QUOTA_MAX_MESSAGES = 1000
@@ -416,6 +417,8 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {
                 "status": "alive", "node": "AetherNode/1.0",
                 "min_ttl_seconds": _MIN_TTL_SECONDS, "max_ttl_seconds": _MAX_TTL_SECONDS,
+                # Lets clients add tomorrow's id only where it will be accepted.
+                "max_fetch_ids": _MAX_FETCH_IDS,
             })
             return
 
@@ -867,7 +870,7 @@ def main():
     # Same formula as client.py's _candidate_inbox, so
     # a /fetch request built for THIS relay's actual retention window can
     # never be rejected for exceeding a cap sized for a different one.
-    _MAX_FETCH_IDS = -(-args.max_ttl // 86400) + 2
+    _MAX_FETCH_IDS = -(-args.max_ttl // 86400) + 3
 
     if args.socket_path == args.gossip_socket_path:
         # _acquire_relay_lock is called once per path below; flock() locks
