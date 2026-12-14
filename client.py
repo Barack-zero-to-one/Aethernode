@@ -893,7 +893,9 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
             else:
                 sender_label = f"unknown ({str(sender_pubkey)[:24]}...)"
             print(f"  {bar}{DIM}From : {_safe_display(sender_label)}{RESET}")
-            if anim:
+            if is_name_announcement(text, claimed):
+                print(f"  {bar}{CYAN}~ Name: {_safe_display(claimed)}{RESET}")
+            elif anim:
                 banner.typewrite(sys.stdout, f"  {bar}{BOLD}Content :{RESET} ", _safe_display(text, multiline=True))
             else:
                 print(f"  {bar}{BOLD}Content :{RESET} {_safe_display(text, multiline=True)}")
@@ -1230,6 +1232,32 @@ def _remember_peer_name(pubkey_b64: str, name: str) -> None:
         pass
 
 
+def is_name_announcement(text: str, claimed) -> bool:
+    """An envelope with a valid name and no text: sent on its own when the
+    sender's name is new or changed, so contacts learn it without waiting
+    for a written message. Never shown as a message."""
+    return bool(claimed) and text == ""
+
+
+def _announced_name(pubkey_b64: str):
+    try:
+        names = _read_json_file(_config_file()).get("announced_names")
+    except ValueError:
+        return None
+    return names.get(_peer_key(pubkey_b64)) if isinstance(names, dict) else None
+
+
+def _remember_announced_name(pubkey_b64: str, name: str) -> None:
+    try:
+        config = _read_json_file(_config_file())
+        names = config.get("announced_names") if isinstance(config.get("announced_names"), dict) else {}
+        names[_peer_key(pubkey_b64)] = name
+        config["announced_names"] = names
+        _write_json_file(_config_file(), config)
+    except (ValueError, OSError):
+        pass
+
+
 def _intro_seen() -> bool:
     try:
         return bool(_read_json_file(_config_file()).get("intro_seen"))
@@ -1350,6 +1378,10 @@ class _ChatSession:
                 if self.on_peer_name:
                     self.on_peer_name(claimed)
             key = _seen_key(msg["signature"])
+            if is_name_announcement(text, claimed):
+                if key not in self.shown_before:
+                    newly_seen[key] = str(msg.get("expires_at") or "")
+                continue
             if key in self.shown_before:
                 self.earlier.append((text, msg.get("timestamp")))
                 continue
@@ -1368,6 +1400,20 @@ class _ChatSession:
             hint = f"python client.py chat {who}" if who else "python client.py fetch"
             self.say(f"  {YELLOW}~ {count} new message{'s' if count > 1 else ''} from {label}{RESET}"
                      f"  {DIM}({hint}){RESET}")
+
+    def announce_name(self) -> None:
+        """Tell the contact my name once per change, inside an encrypted
+        message with no text. A relay that cannot be reached is retried at
+        the next opening; it never stops the chat."""
+        me = load_profile_name()
+        if not me or _announced_name(self.contact_pubkey_b64) == me:
+            return
+        try:
+            payload = build_message_payload(self.private_key, self.address, "", sender_name=me)
+            _http_post(f"{self.relay_url}/publish", payload)
+        except (ConnectionError, ValueError):
+            return
+        _remember_announced_name(self.contact_pubkey_b64, me)
 
     def send(self, text: str) -> None:
         spinner = None
@@ -1432,6 +1478,7 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
         print(f"{BOLD}{CYAN}  AetherNode — Chat with {shown}{RESET}")
         print(f"  {DIM}Type a message and press Enter. Empty line: refresh. /history: earlier. /q: quit.{RESET}")
         print(f"  {'─' * 50}")
+    session.announce_name()
     session.refresh()
 
     stop = threading.Event()

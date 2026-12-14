@@ -2250,9 +2250,10 @@ def main() -> int:
             check("another contact claiming the same name is still announced by its saved name",
                   "1 new message from carol" in out and "je suis Marie" not in out)
             mine = [m for m in store if m.get("sender_pubkey") == client.pubkey_to_b64(alice_priv.public_key())]
-            check("your name reaches the contact inside the encrypted message",
-                  len(mine) == 1 and client.unwrap_text(client.decrypt_message(mine[0], bob_priv))
-                  == ("bonjour Marie", "Jean"))
+            opened = sorted(client.unwrap_text(client.decrypt_message(m, bob_priv)) for m in mine)
+            check("your name reaches the contact inside the encrypted message "
+                  "(the name announcement on opening, then the written message)",
+                  opened == [("", "Jean"), ("bonjour Marie", "Jean")])
             check("the relay never sees your name", "Jean" not in json.dumps(mine))
             check("the contact's chosen name is remembered for that key only",
                   client.load_peer_name(client.pubkey_to_b64(bob_priv.public_key())) == "Marie"
@@ -2561,6 +2562,120 @@ def main() -> int:
     finally:
         client._KEY_DIR = original_key_dir
         shutil.rmtree(seen_home, ignore_errors=True)
+
+    # ─── 26. A chosen name reaches the contact without waiting for a message ─
+    # The name used to travel only inside a written message: change it and,
+    # until someone wrote again, the contact kept showing the old one.
+    print("\n[26] Name announced on opening the chat")
+    homes = {who: Path(tempfile_mod.mkdtemp(prefix=f"aether-name-{who}-")) for who in ("alice", "bob", "carol")}
+    original_key_dir = client._KEY_DIR
+    alice_priv, bob_priv, carol_priv = sender_priv, recipient_priv, attacker_priv
+    keys = {"alice": alice_priv, "bob": bob_priv, "carol": carol_priv}
+    bob_pub_b64 = client.pubkey_to_b64(bob_priv.public_key())
+    store, relay_down = [], [False]
+
+    def name_post(url, body):
+        if relay_down[0]:
+            raise ConnectionError("relay unreachable")
+        if url.endswith("/publish"):
+            store.append(body)
+            return {"status": "ok", "id": len(store)}
+        if url.endswith("/fetch"):
+            wanted = set(body["ids"])
+            return {"messages": [m for m in store if m.get("recipient_id") in wanted]}
+        raise AssertionError(url)
+
+    def name_get(url):
+        if relay_down[0]:
+            raise ConnectionError("relay unreachable")
+        return {"max_ttl_seconds": default_max_ttl}
+
+    def as_user(who):
+        client._KEY_DIR = homes[who]
+
+    def set_name(who, name):
+        as_user(who)
+        path = homes[who] / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if name is None:
+            config.pop("name", None)
+        else:
+            config["name"] = name
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+    def open_chat(who, contact, *steps):
+        as_user(who)
+        it = iter(steps or ("/q",))
+        fn = functools.partial(client.cmd_chat, input_fn=lambda prompt="": next(it), poll_seconds=3600)
+        code, out, error = run_cli(fn, keys[who], contact, None, http_get=name_get, http_post=name_post)
+        return strip_own_codes(out), error
+
+    def from_bob():
+        return [m for m in store if m.get("sender_pubkey") == bob_pub_b64]
+
+    try:
+        for who, contact in (("alice", "bob"), ("bob", "alice"), ("carol", "alice")):
+            as_user(who)
+            other = {"bob": bob_priv, "alice": alice_priv}[contact]
+            run_cli(client.cmd_add, keys[who], contact, client.my_address(other), False)
+            run_cli(client.cmd_set_relay, fake_onion)
+        set_name("alice", "Jean")
+        set_name("bob", "ARSENE")
+
+        out, error = open_chat("bob", "alice")
+        check(f"opening the chat announces Bob's name without him writing ({error})",
+              error is None and len(from_bob()) == 1)
+        as_user("alice")
+        alice_view, error = open_chat("alice", "bob")
+        as_user("alice")
+        check(f"Alice now knows Bob as ARSENE ({error})", client.load_peer_name(bob_pub_b64) == "ARSENE")
+        check("the announcement shows no empty bubble and is not an earlier message",
+              "ARSENE >" not in alice_view and "earlier message" not in alice_view)
+
+        open_chat("bob", "alice")
+        check("reopening without a change sends nothing more", len(from_bob()) == 1)
+
+        set_name("bob", "Arsène")
+        open_chat("bob", "alice")
+        check("a new name is announced again", len(from_bob()) == 2)
+        alice_view, error = open_chat("alice", "bob", "/history", "/q")
+        as_user("alice")
+        check("the new name replaces the old one", client.load_peer_name(bob_pub_b64) == "Arsène")
+        check("announcements never show in /history", "No earlier messages." in alice_view
+              and "Type /history to show them" not in alice_view)
+
+        as_user("alice")
+        code, out, error = run_cli(client.cmd_fetch, alice_priv, fake_onion, http_get=name_get, http_post=name_post)
+        out = strip_own_codes(out)
+        check(f"fetch shows an announcement as a name, not an empty content ({error})",
+              error is None and "~ Name: Arsène" in out and "Content :" not in out)
+
+        set_name("bob", "Zed")
+        relay_down[0] = True
+        out, error = open_chat("bob", "alice")
+        relay_down[0] = False
+        as_user("bob")
+        announced = json.loads((homes["bob"] / "config.json").read_text(encoding="utf-8")).get("announced_names", {})
+        check(f"a relay down during the announcement does not stop the chat ({error})",
+              error is None and len(from_bob()) == 2 and "Zed" not in announced.values())
+        open_chat("bob", "alice")
+        check("the announcement goes out at the next opening", len(from_bob()) == 3)
+
+        set_name("carol", None)
+        before = len(store)
+        open_chat("carol", "alice")
+        check("without a chosen name nothing is announced", len(store) == before)
+
+        store.append(build_signed_payload(bob_priv, client.my_address(alice_priv),
+                                          client.wrap_text("", "\x1b[2Jevil")))
+        open_chat("alice", "bob")
+        as_user("alice")
+        check("an announcement with an invalid name is ignored",
+              client.load_peer_name(bob_pub_b64) == "Zed")
+    finally:
+        client._KEY_DIR = original_key_dir
+        for home in homes.values():
+            shutil.rmtree(home, ignore_errors=True)
 
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
