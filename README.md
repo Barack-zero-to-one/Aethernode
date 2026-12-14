@@ -6,6 +6,20 @@
 
 ---
 
+## Start here (Windows, nothing to install)
+
+1. **Get `AetherNode.zip`** from someone you trust, for example over WhatsApp. Unzip it. Before opening it, compare its fingerprint with them over the phone: they read the SHA-256 the build printed, you check yours with `certutil -hashfile AetherNode.exe SHA256` in a command prompt. If the two do not match, do not open it.
+2. **Double-click `AetherNode.exe`.** The first time, Windows may say "Windows protected your PC": choose "More info", then "Run anyway". The app connects to Tor by itself, which takes a few seconds to a minute.
+3. **Type your name.** The people you write to will see it.
+4. **Send your code.** The app shows your code and copies it: paste it in WhatsApp to your friend. Your friend does the same.
+5. **Paste your friend's code** and type their first name. The chat opens. Call each other once and compare the fingerprint the app shows: if it is the same on both sides, nobody swapped the codes.
+
+Next time, a double-click opens the chat directly. Type a message and press Enter; `/history` shows earlier messages; `/q` quits.
+
+What it needs and what it does not do yet: someone you trust must run a relay (see [Deployment](#deployment-tor-hidden-service)), and the file must have been built with that relay's address. It runs on Windows only for now. If Tor is blocked where you are, it cannot connect yet. Everything below this section is for people who build, run or review AetherNode.
+
+---
+
 ## The Problem
 
 Centralized messaging infrastructure concentrates an extraordinary amount of trust in a small number of operators. A centralized server can suspend an account without appeal, read the content of private conversations, hand user data to a government on request, or erase an entire conversation history overnight. Users of such systems do not own their communications; the operator does. AetherNode is designed to remove that operator from the trust model entirely.
