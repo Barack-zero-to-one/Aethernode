@@ -31,6 +31,25 @@ _JSON_FIELD_OVERHEAD_BYTES = 1_320
 MAX_PUBLISH_BODY_BYTES = _LARGEST_CIPHERTEXT_B64_BYTES + _JSON_FIELD_OVERHEAD_BYTES
 
 
+def decode_canonical_b64(value) -> bytes:
+    """
+    Decode `value` only if it is the one canonical standard-base64 spelling
+    of its bytes (exactly what base64.b64encode produces). 'signature' is
+    excluded from the signed form but used verbatim for dedup and deletion,
+    so a lenient decode would let anyone re-spell a signature (stray
+    characters, extra padding, non-zero padding bits) and have the relay
+    treat a deleted or already-stored message as new. Raises ValueError.
+    """
+    if not isinstance(value, str):
+        raise ValueError("base64 value must be a string")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except binascii.Error as exc:
+        raise ValueError(f"invalid base64: {exc}") from exc
+    if base64.b64encode(raw).decode() != value:
+        raise ValueError("non-canonical base64 encoding")
+    return raw
+
 def write_private_file(path, data: bytes) -> None:
     """
     Write `data` to `path` so the file is owner-only (0600) from the moment
