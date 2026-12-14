@@ -363,7 +363,9 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _read_body(self, content_length: int) -> bytes | None:
-        if content_length == 0:
+        # <= 0, not == 0: rfile.read(-1) would read until EOF with no bound,
+        # bypassing the body-size cap checked by every caller.
+        if content_length <= 0:
             return None
         return self.rfile.read(content_length)
 
