@@ -1182,6 +1182,7 @@ class _ChatSession:
         self.on_peer_name = None  # called with a newly chosen name (the header updates its title)
         self.anim = _anim()
         self.spinner = None  # the "sending" spinner, redrawn after any line printed meanwhile
+        self.erase_echo = False  # set by cmd_chat when a person types at a real console
 
     def say(self, line: str) -> None:
         with self.lock:
@@ -1264,9 +1265,10 @@ class _ChatSession:
         spinner = None
         if self.anim:
             with self.lock:
-                if sys.stdin.isatty():  # replace the echoed input line with the bubble
+                if self.erase_echo:  # replace the line the terminal echoed with the bubble
                     cols = max(banner.terminal_size().columns, 20)
-                    sys.stdout.write(f"\x1b[{-(-max(len(text), 1) // cols)}F\x1b[J")
+                    # cursor-up (A) stops at the scroll region's top, so it can never reach the header
+                    sys.stdout.write(f"\x1b[{-(-max(len(text), 1) // cols)}A\r\x1b[J")
                 spinner = banner.Spinner(sys.stdout, "sending…", lock=self.lock, min_seconds=0.2)
             self.spinner = spinner.start()
         try:
@@ -1311,6 +1313,7 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
     show_banner(sleep=sleep, manifesto=first, name=load_profile_name(), short_line=not first)
     _mark_intro_seen()
     session = _ChatSession(private_key, relay_url, name, contacts[name])
+    session.erase_echo = input_fn is input and _interactive()
     # On a large enough terminal the coin keeps spinning in a header pinned
     # above the chat; it prints under the same lock as the chat itself.
     shown = _safe_display(session.peer or name)

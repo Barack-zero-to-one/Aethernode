@@ -1873,6 +1873,22 @@ def main() -> int:
                 mine = [ln for ln in rendered.split("\n") if "Jean > bonjour Marie" in ln]
                 check("your bubble sits on the right of the screen",
                       len(mine) == 1 and mine[0].index("Jean >") > 30)
+            class TtyIn(io.StringIO):
+                def isatty(self):
+                    return True  # e.g. stdin on NUL under Windows claims to be a console
+
+            original_stdin = sys.stdin
+            sys.stdin = TtyIn()
+            try:
+                scripted = functools.partial(client.cmd_chat, input_fn=lines("bonjour encore", "/q"),
+                                             poll_seconds=3600, sleep=lambda s: None, header_tick=0.05)
+                out, code, error, took = run_tty(scripted, alice_priv, "bob", None)
+            finally:
+                sys.stdin = original_stdin
+            check("scripted input never erases screen lines, even when stdin claims a terminal",
+                  error is None and "\x1b[J" not in out and not re.search(r"\x1b\[[0-9]+[AF]", out))
+            chat = functools.partial(client.cmd_chat, input_fn=lines("/q"), poll_seconds=3600,
+                                     sleep=lambda s: None, header_tick=0.05)
             out, code, error, took = run_tty(chat, alice_priv, "bob", None, stream=io.StringIO())
             check("chat, not a terminal: unchanged lines", "Marie > salut Jean" in strip_own_codes(out) and "▌" not in out
                   and not SPIN & set(out))
