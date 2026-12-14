@@ -18,6 +18,8 @@ Commands:
 import argparse
 import base64
 import getpass
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -36,7 +38,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from protocol import PAD_BUCKETS, blind_recipient_id, day_bucket, decode_canonical_b64, write_private_file
+from protocol import (PAD_BUCKETS, day_bucket, decode_canonical_b64, format_address, inbox_day_key,
+                      inbox_recipient_id, parse_address, write_private_file)
 
 # Every status line below uses ANSI color codes and a few Unicode symbols
 # (checkmarks, crosses). A legacy 8-bit console encoding (cp1252, still the
@@ -615,35 +618,53 @@ def _http_get(url: str) -> dict:
 
 # ─── Command: register ────────────────────────────────────────────────────────
 
+def derive_inbox_secret(private_key) -> bytes:
+    """
+    The inbox secret behind this identity's address (see protocol.py §
+    Secret Inbox Addresses). Derived from the private exponent, so it needs
+    no extra file and is protected exactly like the key itself; a new key
+    means a new address.
+    """
+    d = private_key.private_numbers().d
+    d_bytes = d.to_bytes((d.bit_length() + 7) // 8, "big")
+    return hmac.new(d_bytes, b"aether-inbox-secret-v1", hashlib.sha256).digest()
+
+
+def my_address(private_key) -> str:
+    pub_der = base64.b64decode(pubkey_to_b64(private_key.public_key()))
+    return format_address(pub_der, derive_inbox_secret(private_key))
+
+
 def cmd_register(private_key):
     """
-    Display the user's public identity key.
-    This base64 string is the user's "address" — share it to receive messages.
+    Display the user's address: public key plus inbox secret. Only people
+    given this address (in person, e.g. by QR) can reach the inbox.
     """
-    pubkey_b64 = pubkey_to_b64(private_key.public_key())
+    address = my_address(private_key)
     print(f"\n{BOLD}{CYAN}  ╔══════════════════════════════════════╗{RESET}")
     print(f"{BOLD}{CYAN}  ║       AetherNode Identity            ║{RESET}")
     print(f"{BOLD}{CYAN}  ╚══════════════════════════════════════╝{RESET}")
-    print(f"\n  {DIM}Your public key is your decentralized address.{RESET}")
-    print(f"  {DIM}Share it with anyone who wants to send you a message.{RESET}")
-    print(f"\n  {BOLD}Public Key (base64 DER):{RESET}")
-    print(f"\n  {GREEN}{pubkey_b64}{RESET}")
+    print(f"\n  {DIM}This is your address. Give it only to people you want to hear from,{RESET}")
+    print(f"  {DIM}ideally in person (e.g. as a QR code): anyone holding it can write to you.{RESET}")
+    print(f"\n  {BOLD}Address:{RESET}")
+    print(f"\n  {GREEN}{address}{RESET}")
     print(f"\n  {DIM}Private key : {PRIV_KEY_FILE}{RESET}")
     print(f"  {DIM}Public key  : {PUB_KEY_FILE}{RESET}\n")
 
 
 # ─── Command: send ────────────────────────────────────────────────────────────
 
-def cmd_send(private_key, relay_url: str, recipient_b64: str, message: str, ttl_seconds: int = DEFAULT_TTL_SECONDS):
+def cmd_send(private_key, relay_url: str, recipient_address: str, message: str, ttl_seconds: int = DEFAULT_TTL_SECONDS):
     """Encrypt the message for the recipient, sign it, and POST to the relay."""
     print(f"\n{BOLD}{CYAN}  AetherNode — Sending Message{RESET}")
     print(f"  {'─' * 50}")
 
-    # Load recipient public key from the base64 argument
+    # Parse the recipient's address: public key + inbox secret
     try:
-        recipient_public_key = b64_to_pubkey(recipient_b64)
-    except Exception as exc:
-        print(f"\n  {RED}✗ Invalid recipient public key: {exc}{RESET}\n")
+        recipient_pub_der, recipient_secret = parse_address(recipient_address)
+        recipient_public_key = serialization.load_der_public_key(recipient_pub_der)
+    except ValueError as exc:
+        print(f"\n  {RED}✗ {exc}{RESET}\n")
         sys.exit(1)
 
     # Step 1: Hybrid encrypt
@@ -663,7 +684,7 @@ def cmd_send(private_key, relay_url: str, recipient_b64: str, message: str, ttl_
     payload = {
         "version":       "1",
         "sender_pubkey": sender_b64,
-        "recipient_id":  blind_recipient_id(base64.b64decode(recipient_b64), day_bucket(now)),
+        "recipient_id":  inbox_recipient_id(inbox_day_key(recipient_secret, day_bucket(now)), recipient_pub_der),
         "encrypted_key": enc["encrypted_key"],
         "nonce":         enc["nonce"],
         "ciphertext":    enc["ciphertext"],
@@ -688,9 +709,9 @@ def cmd_send(private_key, relay_url: str, recipient_b64: str, message: str, ttl_
 
 # ─── Command: fetch ───────────────────────────────────────────────────────────
 
-def _candidate_recipient_ids(pubkey_der: bytes, max_ttl_seconds: int) -> list:
+def _candidate_inbox(pubkey_der: bytes, inbox_secret: bytes, max_ttl_seconds: int) -> dict:
     """
-    Every blind_recipient_id a message addressed to this identity could
+    {recipient_id: day_key} for every inbox id a message addressed to this identity could
     still legitimately be using: today's, plus one for every day back
     through the relay's own retention window (a message sent up to
     max_ttl_seconds ago and not yet expired could have been addressed with
@@ -699,10 +720,11 @@ def _candidate_recipient_ids(pubkey_der: bytes, max_ttl_seconds: int) -> list:
     """
     lookback_days = -(-max_ttl_seconds // 86400) + 1  # ceil(max_ttl/86400) + 1-day buffer
     now = datetime.now(timezone.utc)
-    return [
-        blind_recipient_id(pubkey_der, day_bucket(now - timedelta(days=offset)))
-        for offset in range(lookback_days + 1)  # inclusive of today
-    ]
+    candidates = {}
+    for offset in range(lookback_days + 1):  # inclusive of today
+        day_key = inbox_day_key(inbox_secret, day_bucket(now - timedelta(days=offset)))
+        candidates[inbox_recipient_id(day_key, pubkey_der)] = day_key
+    return candidates
 
 
 def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
@@ -729,10 +751,10 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
         print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
 
-    candidate_ids = _candidate_recipient_ids(my_pubkey_der, max_ttl_seconds)
+    candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds)
 
     try:
-        result = _http_post(f"{relay_url}/fetch", {"ids": candidate_ids})
+        result = _http_post(f"{relay_url}/fetch", {"ids": list(candidates)})
     except ConnectionError as exc:
         print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
@@ -782,10 +804,14 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
         # A 4th, explicit status line whenever --delete-after-read is set —
         # a network failure here must never be silent, or the user could be
         # left believing sanitization happened when it didn't.
-        if delete_after_read and decrypted:
+        day_key = candidates.get(msg.get("recipient_id"))
+        if delete_after_read and decrypted and day_key is None:
+            print(f"  {YELLOW}~ Not deleted: this message is not addressed to one of your current inbox ids{RESET}")
+        elif delete_after_read and decrypted:
             target_signature = msg.get("signature", "")
             try:
-                delete_result = _http_post(f"{relay_url}/delete", _build_delete_payload(private_key, target_signature))
+                delete_result = _http_post(f"{relay_url}/delete",
+                                           _build_delete_payload(private_key, target_signature, day_key))
                 if delete_result.get("status") == "deleted":
                     print(f"  {GREEN}✓ Deleted from relay (propagating across mesh){RESET}")
                 else:
@@ -800,12 +826,15 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
 
 # ─── Command: delete ──────────────────────────────────────────────────────────
 
-def _build_delete_payload(private_key, target_signature: str) -> dict:
+def _build_delete_payload(private_key, target_signature: str, day_key: bytes) -> dict:
+    """day_key is the key of the day the message was addressed with: the relay
+    checks recipient_id == HMAC(day_key, recipient_pubkey) and this signature."""
     payload = {
-        "version":          "1",
+        "version":          "2",
         "action":           "delete",
         "target_signature": target_signature,
         "recipient_pubkey": pubkey_to_b64(private_key.public_key()),
+        "day_key":          base64.b64encode(day_key).decode(),
         "timestamp":        datetime.now(timezone.utc).isoformat(),
     }
     payload["signature"] = sign_payload(payload, private_key)
@@ -819,7 +848,23 @@ def cmd_delete(private_key, relay_url: str, target_signature: str):
     print(f"  {YELLOW}! This reveals your permanent public key to the relay and its "
           f"trusted peers, tied to this message — see README § Data Retention.{RESET}")
 
-    payload = _build_delete_payload(private_key, target_signature)
+    # The relay needs the day the message was addressed with; find it by
+    # reading our own inbox (the same request a normal fetch sends).
+    my_pubkey_der = base64.b64decode(pubkey_to_b64(private_key.public_key()))
+    try:
+        health = _http_get(f"{relay_url}/health")
+        max_ttl_seconds = _validated_max_ttl(health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK))
+        candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds)
+        inbox = _http_post(f"{relay_url}/fetch", {"ids": list(candidates)}).get("messages", [])
+    except (ConnectionError, ValueError) as exc:
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
+        sys.exit(1)
+    day_key = next((candidates.get(m.get("recipient_id")) for m in inbox
+                    if isinstance(m, dict) and m.get("signature") == target_signature), None)
+    if day_key is None:
+        print(f"\n  {RED}✗ Message not found in your inbox on this relay{RESET}\n")
+        sys.exit(1)
+    payload = _build_delete_payload(private_key, target_signature, day_key)
 
     print(f"  {DIM}Requesting deletion of {target_signature[:24]}...{RESET}", end=" ", flush=True)
     try:
@@ -853,7 +898,7 @@ def main():
         epilog="""
 examples:
   python client.py register
-  python client.py send http://<56charbase32>.onion <BOB_PUBKEY> "Hello, free world"
+  python client.py send http://<56charbase32>.onion <BOB_ADDRESS> "Hello, free world"
   python client.py fetch http://<56charbase32>.onion
 
   # Two identities on one machine (testing Alice ↔ Bob):
@@ -872,7 +917,7 @@ examples:
 
     sub.add_parser(
         "register",
-        help="Display your decentralized public identity key",
+        help="Display your AetherNode address (share it in person, e.g. as a QR code)",
     )
 
     _socks_parent = argparse.ArgumentParser(add_help=False)
@@ -885,7 +930,7 @@ examples:
 
     p_send = sub.add_parser("send", parents=[_socks_parent], help="Encrypt, sign, and broadcast a message")
     p_send.add_argument("relay",         help="Relay .onion address (e.g. http://<56chars>.onion)")
-    p_send.add_argument("recipient_key", help="Recipient's base64 public key")
+    p_send.add_argument("recipient_address", help="Recipient's AetherNode address (aether1:...), shared in person")
     p_send.add_argument("message",       help="Plaintext message to send")
     p_send.add_argument("--ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS,
                         help=f"Seconds until the relay purges this message (default: "
@@ -919,7 +964,7 @@ examples:
     if args.command == "register":
         cmd_register(private_key)
     elif args.command == "send":
-        cmd_send(private_key, _require_onion_relay(args.relay), args.recipient_key, args.message, args.ttl_seconds)
+        cmd_send(private_key, _require_onion_relay(args.relay), args.recipient_address, args.message, args.ttl_seconds)
     elif args.command == "fetch":
         cmd_fetch(private_key, _require_onion_relay(args.relay), args.delete_after_read)
     elif args.command == "delete":

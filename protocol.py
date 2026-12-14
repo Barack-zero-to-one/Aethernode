@@ -67,48 +67,80 @@ def write_private_file(path, data: bytes) -> None:
         fh.write(data)
 
 
-# ─── Rotating Blind Recipient Identifiers (metadata-hiding) ──────────────────
-# The relay indexes and serves messages by recipient_id, but must never be
-# able to derive a permanent, unkeyed mapping from a recipient's identity to
-# every message ever addressed to them just by grouping repeated identifier
-# values in its own database. blind_recipient_id() replaces the earlier
-# static SHA-256(pubkey) address with a value that also depends on the UTC
-# calendar day, so an observer with database/log access but no specific
-# user's public key can only ever cluster "same day" traffic, not a user's
-# entire retention-window history. Shared here (not duplicated separately in
-# client.py and gossip.py, which must never import each other) so both sides
-# of the protocol can never silently compute this differently.
+# ─── Secret Inbox Addresses (rotating, unaddressable by strangers) ───────────
+# The relay indexes and serves messages by recipient_id. It used to be
+# HMAC(pubkey, day): a public key is public, so any stranger could compute
+# anyone's inbox id and fill its storage quota. The id is now keyed on an
+# inbox secret that only the recipient and the contacts they gave their
+# address to know (exchanged in person, e.g. by QR):
 #
-# This does NOT hide anything from an adversary who already has (or later
-# obtains) the target's public key: a pubkey is not a secret — it must be
-# shared for anyone to message that person at all — so such an adversary can
-# always recompute every candidate day within a relay's retention window
-# (at most a few dozen HMAC calls) and fully reconstruct history regardless
-# of rotation. Rotation only raises the bar for an observer who never had
-# the key in the first place. See README § Data Retention for the complete,
-# precisely-stated threat model, including what this deliberately does not
-# protect (sender_pubkey is unrotated; deleting a message reveals your real
-# key to the relay and its peers).
+#   day_key      = HMAC(inbox_secret, "aether-inbox-day:" + UTC day)
+#   recipient_id = HMAC(day_key, recipient pubkey DER)
+#
+# Still rotating daily, so passive database observers can only cluster one
+# day of traffic. A delete request reveals one day_key (never the secret)
+# and must also be signed by the recipient's key, so the relay can check
+# recipient_id == HMAC(day_key, signer pubkey) without a day search.
+# Honest limits: a relay operator still sees the ids stored in its own
+# database and can target those days; a contact who leaks the address
+# re-opens the inbox to strangers until the address is rotated. Shared here
+# because client.py and gossip.py must never import each other.
 
-def blind_recipient_id(pubkey_der: bytes, day: str) -> str:
-    """
-    HMAC-SHA256(key=pubkey_der, msg=day), hex-encoded — same 64-hex-char
-    shape as the static address it replaces, so no downstream length bound
-    changes. HMAC, not a bare hash of the concatenation: HMAC is the
-    standard, side-channel-considered construction for a keyed hash and
-    avoids ever having to reason about concatenation-ambiguity edge cases.
-    Note (not a weakness, just worth knowing before "optimizing" this):
-    RSA-2048 SubjectPublicKeyInfo DER exceeds SHA-256's 64-byte HMAC block
-    size, so per RFC 2104 the key is pre-hashed internally by hmac itself to
-    SHA-256(pubkey_der) before use — numerically identical to the address
-    this function replaces. That's exactly HMAC's defined behavior for long
-    keys and doesn't weaken it as a PRF.
-    """
-    return hmac.new(pubkey_der, day.encode(), hashlib.sha256).hexdigest()
+ADDRESS_PREFIX = "aether1:"
+INBOX_SECRET_BYTES = 32
+
+
+def inbox_day_key(inbox_secret: bytes, day: str) -> bytes:
+    """Per-day key for an inbox; revealing it exposes only that day's id."""
+    return hmac.new(inbox_secret, b"aether-inbox-day:" + day.encode(), hashlib.sha256).digest()
+
+
+def inbox_recipient_id(day_key: bytes, pubkey_der: bytes) -> str:
+    """64 hex chars, same shape as before, so no length bound changes."""
+    return hmac.new(day_key, pubkey_der, hashlib.sha256).hexdigest()
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _unb64url(text: str) -> bytes:
+    if not text or any(c not in _B64URL_ALPHABET for c in text):
+        raise ValueError("invalid characters")
+    raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    if _b64url(raw) != text:
+        raise ValueError("non-canonical encoding")
+    return raw
+
+
+_B64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+
+def format_address(pubkey_der: bytes, inbox_secret: bytes) -> str:
+    """The shareable address: aether1:<pubkey b64url>.<inbox secret b64url>."""
+    return f"{ADDRESS_PREFIX}{_b64url(pubkey_der)}.{_b64url(inbox_secret)}"
+
+
+def parse_address(address) -> tuple[bytes, bytes]:
+    """Return (pubkey_der, inbox_secret) or raise ValueError with a clear reason."""
+    if not isinstance(address, str) or not address.startswith(ADDRESS_PREFIX):
+        raise ValueError("A full AetherNode address is required (it starts with "
+                         f"'{ADDRESS_PREFIX}'); a public key alone cannot reach an inbox. "
+                         "Ask your contact to share their address in person, e.g. by QR.")
+    parts = address[len(ADDRESS_PREFIX):].split(".")
+    if len(parts) != 2:
+        raise ValueError("Malformed AetherNode address: expected '<public key>.<inbox secret>'")
+    try:
+        pubkey_der, inbox_secret = _unb64url(parts[0]), _unb64url(parts[1])
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError(f"Malformed AetherNode address: {exc}") from exc
+    if len(inbox_secret) != INBOX_SECRET_BYTES:
+        raise ValueError(f"Malformed AetherNode address: inbox secret must be {INBOX_SECRET_BYTES} bytes")
+    return pubkey_der, inbox_secret
 
 
 def day_bucket(dt: datetime) -> str:
-    """UTC calendar day, e.g. '2026-07-22' — the rotation unit blind_recipient_id
+    """UTC calendar day, e.g. '2026-07-22' — the rotation unit inbox_day_key
     is keyed on. Synchronized across all users (everyone's addresses change at
     the same UTC boundary) rather than staggered per-user, which avoids
     leaking an individual's own rotation-timing pattern as a side channel."""
