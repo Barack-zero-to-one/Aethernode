@@ -10,6 +10,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import os
 from datetime import datetime, timezone
 
 # Every plaintext is padded to one of these sizes before AES-256-GCM
@@ -48,6 +49,22 @@ def decode_canonical_b64(value) -> bytes:
     if base64.b64encode(raw).decode() != value:
         raise ValueError("non-canonical base64 encoding")
     return raw
+
+def write_private_file(path, data: bytes) -> None:
+    """
+    Write `data` to `path` so the file is owner-only (0600) from the moment
+    it holds any byte: created with mode 0600 instead of the umask default,
+    and an already existing file (possibly 0644) is narrowed with fchmod
+    BEFORE being truncated and rewritten. Shared by client.py and gossip.py,
+    which must not import each other. POSIX modes do not exist on Windows,
+    where the mode argument is ignored.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fh.fileno(), 0o600)
+        fh.truncate(0)
+        fh.write(data)
 
 
 # ─── Rotating Blind Recipient Identifiers (metadata-hiding) ──────────────────

@@ -36,7 +36,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from protocol import PAD_BUCKETS, blind_recipient_id, day_bucket, decode_canonical_b64
+from protocol import PAD_BUCKETS, blind_recipient_id, day_bucket, decode_canonical_b64, write_private_file
 
 # Every status line below uses ANSI color codes and a few Unicode symbols
 # (checkmarks, crosses). A legacy 8-bit console encoding (cp1252, still the
@@ -171,7 +171,7 @@ def _generate_keypair(key_passphrase_env: str | None = None):
         serialization.BestAvailableEncryption(passphrase)
         if passphrase is not None else serialization.NoEncryption()
     )
-    PRIV_KEY_FILE.write_bytes(
+    write_private_file(PRIV_KEY_FILE,
         private_key.private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8,
