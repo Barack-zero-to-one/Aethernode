@@ -661,11 +661,12 @@ def _signed_payload(private_key, recipient_pub_der: bytes, recipient_secret: byt
 
 
 def build_message_payload(private_key, recipient_address: str, message: str,
-                          ttl_seconds: int = DEFAULT_TTL_SECONDS) -> dict:
-    """Encrypt `message` for `recipient_address` and sign it. Raises
-    ValueError for a bad address or an oversized message."""
+                          ttl_seconds: int = DEFAULT_TTL_SECONDS, sender_name=None) -> dict:
+    """Encrypt `message` (with `sender_name` inside, if given) for
+    `recipient_address` and sign it. Raises ValueError for a bad address or
+    an oversized message."""
     recipient_pub_der, recipient_secret = parse_address(recipient_address)
-    enc = encrypt_message(message, serialization.load_der_public_key(recipient_pub_der))
+    enc = encrypt_message(wrap_text(message, sender_name), serialization.load_der_public_key(recipient_pub_der))
     return _signed_payload(private_key, recipient_pub_der, recipient_secret, enc, ttl_seconds)
 
 
@@ -685,7 +686,7 @@ def cmd_send(private_key, relay_url: str, recipient_address: str, message: str, 
     # Step 1: Hybrid encrypt
     print(f"  {DIM}[1/3] Encrypting  (AES-256-GCM + RSA-OAEP)...{RESET}", end=" ", flush=True)
     try:
-        enc = encrypt_message(message, recipient_public_key)
+        enc = encrypt_message(wrap_text(message, load_profile_name()), recipient_public_key)
     except ValueError as exc:
         print(f"{RED}failed{RESET}")
         print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
@@ -779,16 +780,15 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
     for idx, msg in enumerate(messages, 1):
         ts           = msg.get("timestamp", "unknown time")
         sender_pubkey = msg.get("sender_pubkey", "")
-        sender_short = names.get(sender_pubkey) or f"unknown ({str(sender_pubkey)[:24]}...)"
-
+        contact = names.get(sender_pubkey)
         print(f"  {BOLD}Message {idx}{RESET}")
-        print(f"  {DIM}From : {_safe_display(sender_short)}{RESET}")
         print(f"  {DIM}Time : {_safe_display(ts)}{RESET}")
 
         # Verify the sender's signature before trusting any content
         if verify_payload_signature(msg):
             print(f"  {GREEN}{BOLD}✓ Signature verified — message is authentic and unmodified{RESET}")
         else:
+            print(f"  {DIM}From : {_safe_display(contact or f'unknown ({str(sender_pubkey)[:24]}...)')}{RESET}")
             print(f"  {RED}{BOLD}✗ Signature INVALID — possible forgery or relay tampering{RESET}")
             print(f"  {RED}  Refusing to decrypt untrusted message.{RESET}")
             print(f"  {'─' * 50}")
@@ -797,11 +797,25 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
         # Decrypt using our private key
         decrypted = False
         try:
-            plaintext = decrypt_message(msg, private_key)
-            print(f"  {BOLD}Content :{RESET} {_safe_display(plaintext, multiline=True)}")
+            text, claimed = unwrap_text(decrypt_message(msg, private_key))
             decrypted = True
         except Exception as exc:
+            print(f"  {DIM}From : {_safe_display(contact or f'unknown ({str(sender_pubkey)[:24]}...)')}{RESET}")
             print(f"  {RED}✗ Decryption failed (message may not be addressed to you): {_safe_display(exc)}{RESET}")
+        if decrypted:
+            # A chosen name never hides who signed: a saved contact keeps its
+            # saved name beside it, a stranger's name is marked unverified.
+            if contact and claimed:
+                sender_label = f"{claimed} ({contact})"
+                _remember_peer_name(sender_pubkey, claimed)
+            elif contact:
+                sender_label = contact
+            elif claimed:
+                sender_label = f"{claimed} (unverified, unknown key {str(sender_pubkey)[:24]}...)"
+            else:
+                sender_label = f"unknown ({str(sender_pubkey)[:24]}...)"
+            print(f"  {DIM}From : {_safe_display(sender_label)}{RESET}")
+            print(f"  {BOLD}Content :{RESET} {_safe_display(text, multiline=True)}")
 
         # A 4th, explicit status line whenever --delete-after-read is set —
         # a network failure here must never be silent, or the user could be
@@ -934,7 +948,9 @@ def cmd_contacts(private_key):
         print(f"  {DIM}No contacts yet. Add one with: python client.py add <name> <address>{RESET}\n")
         return
     for name in sorted(contacts):
-        print(f"  {BOLD}{name:<32}{RESET} {DIM}{address_fingerprint(contacts[name])}{RESET}")
+        chosen = load_peer_name(base64.b64encode(parse_address(contacts[name])[0]).decode())
+        label = f"{name} ({chosen})" if chosen else name
+        print(f"  {BOLD}{_safe_display(label):<32}{RESET} {DIM}{address_fingerprint(contacts[name])}{RESET}")
     print()
 
 
@@ -996,14 +1012,15 @@ def _interactive(stdin=None, stdout=None) -> bool:
 
 
 def ensure_name(input_fn=input):
-    """Ask for the user's name once and keep it in config.json. It is only
-    shown on this machine (welcome, chat label) and never sent anywhere."""
+    """Ask for the user's name once and keep it in config.json. It is shown
+    in the welcome and the chat, and travels inside your encrypted messages
+    so the people you write to see it; the relay never sees it."""
     name = load_profile_name()
     if name:
         return name
     for _ in range(5):
         try:
-            answer = input_fn("  What's your name? ")
+            answer = input_fn("  What's your name? (shown to the people you write to) ")
         except (EOFError, KeyboardInterrupt):
             return None
         name = _valid_name(answer)
@@ -1017,6 +1034,62 @@ def ensure_name(input_fn=input):
             return name
         print(f"  {YELLOW}{_NAME_RULE}{RESET}")
     return None
+
+
+_ENVELOPE = "msg-v2"
+
+
+def wrap_text(text: str, name=None) -> str:
+    """The text to encrypt: with your name, a small JSON envelope the relay
+    never sees (it is encrypted with the text); without, the text as is."""
+    if not name:
+        return text
+    return json.dumps({"aether": _ENVELOPE, "from": name, "text": text}, ensure_ascii=False,
+                      separators=(",", ":"))
+
+
+def unwrap_text(plaintext: str):
+    """(text, sender's chosen name or None). Anything that is not a valid
+    envelope is plain text from an older client; an invalid name is dropped."""
+    if not plaintext.startswith('{"aether":'):
+        return plaintext, None
+    try:
+        data = json.loads(plaintext)
+    except ValueError:
+        return plaintext, None
+    if not isinstance(data, dict) or data.get("aether") != _ENVELOPE or not isinstance(data.get("text"), str):
+        return plaintext, None
+    return data["text"], _valid_name(data.get("from"))
+
+
+def _peer_key(pubkey_b64: str) -> str:
+    try:
+        der = base64.b64decode(pubkey_b64, validate=True)
+    except (ValueError, TypeError):
+        der = str(pubkey_b64).encode()
+    return hashlib.sha256(der).hexdigest()[:32]
+
+
+def load_peer_name(pubkey_b64: str):
+    """The name a saved contact chose, as last seen in a verified message."""
+    try:
+        names = _read_json_file(_config_file()).get("peer_names")
+    except ValueError:
+        return None
+    return _valid_name(names.get(_peer_key(pubkey_b64))) if isinstance(names, dict) else None
+
+
+def _remember_peer_name(pubkey_b64: str, name: str) -> None:
+    """Called only for verified messages signed by a saved contact."""
+    try:
+        config = _read_json_file(_config_file())
+        names = config.get("peer_names") if isinstance(config.get("peer_names"), dict) else {}
+        if names.get(_peer_key(pubkey_b64)) != name:
+            names[_peer_key(pubkey_b64)] = name
+            config["peer_names"] = names
+            _write_json_file(_config_file(), config)
+    except (ValueError, OSError):
+        pass
 
 
 def _intro_seen() -> bool:
@@ -1047,7 +1120,9 @@ class _ChatSession:
         self.address = address
         self.seen = set()
         self.lock = threading.Lock()
-        self.me = load_profile_name() or "me"
+        self.me = load_profile_name()
+        self.peer = load_peer_name(self.contact_pubkey_b64)
+        self.on_peer_name = None  # called with a newly chosen name (the header updates its title)
 
     def say(self, line: str) -> None:
         with self.lock:
@@ -1078,10 +1153,15 @@ class _ChatSession:
                     who = names.get(sender, "")
                     others[who] = others.get(who, 0) + 1
                     continue
-                text = decrypt_message(msg, self.private_key)
+                text, claimed = unwrap_text(decrypt_message(msg, self.private_key))
             except Exception:
                 continue
-            self.say(f"  {CYAN}{self.name} >{RESET} {_safe_display(text, multiline=True)}")
+            if claimed and claimed != self.peer:
+                self.peer = claimed
+                _remember_peer_name(sender, claimed)
+                if self.on_peer_name:
+                    self.on_peer_name(claimed)
+            self.say(f"  {CYAN}{_safe_display(self.peer or self.name)} >{RESET} {_safe_display(text, multiline=True)}")
         for who, count in sorted(others.items()):
             label = who if who else "an unknown sender"
             hint = f"python client.py chat {who}" if who else "python client.py fetch"
@@ -1090,12 +1170,12 @@ class _ChatSession:
 
     def send(self, text: str) -> None:
         try:
-            payload = build_message_payload(self.private_key, self.address, text)
+            payload = build_message_payload(self.private_key, self.address, text, sender_name=self.me)
             _http_post(f"{self.relay_url}/publish", payload)
         except (ValueError, ConnectionError) as exc:
             self.say(f"  {RED}✗ not sent: {_safe_display(exc)}{RESET}")
             return
-        self.say(f"  {GREEN}{_safe_display(self.me)} >{RESET} {_safe_display(text, multiline=True)}")
+        self.say(f"  {GREEN}{_safe_display(self.me or 'me')} >{RESET} {_safe_display(text, multiline=True)}")
 
 
 def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds=None,
@@ -1127,9 +1207,12 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
     session = _ChatSession(private_key, relay_url, name, contacts[name])
     # On a large enough terminal the coin keeps spinning in a header pinned
     # above the chat; it prints under the same lock as the chat itself.
-    header = banner.StickyHeader(sys.stdout, session.lock, f"Chat with {name}", tick=header_tick)
+    shown = _safe_display(session.peer or name)
+    header = banner.StickyHeader(sys.stdout, session.lock, f"Chat with {shown}", tick=header_tick)
     if not header.start():
-        print(f"{BOLD}{CYAN}  AetherNode — Chat with {name}{RESET}")
+        print(f"{BOLD}{CYAN}  AetherNode — Chat with {shown}{RESET}")
+    else:
+        session.on_peer_name = lambda chosen: setattr(header, "title", f"Chat with {_safe_display(chosen)}")
         print(f"  {DIM}Type a message and press Enter. Empty line: refresh. /q: quit.{RESET}")
         print(f"  {'─' * 50}")
     session.refresh()

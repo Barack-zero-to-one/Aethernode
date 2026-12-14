@@ -1600,6 +1600,119 @@ def main() -> int:
                                    http_post=lambda url, body: {"status": "ok", "id": 1})
         check("send stays plain for scripts (no banner)", "coded by" not in out and COIN not in out)
 
+    # ─── 22. Your name travels encrypted to the people you write to ──────
+    # The sender's chosen name rides inside the encrypted text, so the
+    # relay never sees it; the reader revalidates it and never lets it hide
+    # who really signed the message.
+    print("\n[22] Display name inside the encrypted message")
+    has_names = all(hasattr(client, n) for n in ("wrap_text", "unwrap_text", "load_peer_name"))
+    check("display-name API exists (wrap_text, unwrap_text, load_peer_name)", has_names)
+    if has_names:
+        check("round trip: text and name come back", client.unwrap_text(client.wrap_text("salut\nça va ?", "Jean"))
+              == ("salut\nça va ?", "Jean"))
+        check("no name: the text is sent exactly as before", client.wrap_text("hello", None) == "hello")
+        check("an old message without envelope reads as plain text", client.unwrap_text("hello") == ("hello", None))
+        tricky = '{"aether":"msg-v2","from":"Jean"'
+        check("a broken envelope is shown as typed, with no name", client.unwrap_text(tricky) == (tricky, None))
+        check("a text that is itself JSON survives the round trip",
+              client.unwrap_text(client.wrap_text('{"a": 1}', "Jean")) == ('{"a": 1}', "Jean"))
+        for bad in ("", "   ", "x" * 33, "Je\x1b[2Jan", "Je‮an", "Je\nan", 42, None):
+            env = json.dumps({"aether": "msg-v2", "from": bad, "text": "hi"})
+            check(f"a hostile name {bad!r} is dropped, the text kept", client.unwrap_text(env) == ("hi", None))
+        env = json.dumps({"aether": "msg-v2", "from": "Jean", "text": 7})
+        check("an envelope whose text is not a string is shown raw", client.unwrap_text(env) == (env, None))
+
+        usable = client.PAD_BUCKETS[-1] - 4
+        bob_address_n = client.my_address(recipient_priv)
+        client.build_message_payload(sender_priv, bob_address_n, "a" * usable)
+        try:
+            client.build_message_payload(sender_priv, bob_address_n, "a" * usable, sender_name="Jean")
+            too_big = None
+        except ValueError as exc:
+            too_big = str(exc)
+        check(f"the size limit still holds once the name is added ({too_big and too_big[:40]})",
+              too_big is not None and "padding bucket" in too_big)
+
+        names_home = Path(tempfile_mod.mkdtemp(prefix="aether-names-"))
+        original_key_dir = client._KEY_DIR
+        client._KEY_DIR = names_home
+        alice_priv, bob_priv, carol_priv = sender_priv, recipient_priv, attacker_priv
+        alice_address = client.my_address(alice_priv)
+        try:
+            run_cli(client.cmd_add, alice_priv, "bob", client.my_address(bob_priv), False)
+            run_cli(client.cmd_add, alice_priv, "carol", client.my_address(carol_priv), False)
+            run_cli(client.cmd_set_relay, fake_onion)
+            config = json.loads((names_home / "config.json").read_text(encoding="utf-8"))
+            config["name"] = "Jean"
+            (names_home / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            store = []
+
+            def relay_post(url, body):
+                if url.endswith("/publish"):
+                    store.append(body)
+                    return {"status": "ok", "id": len(store)}
+                if url.endswith("/fetch"):
+                    wanted = set(body["ids"])
+                    return {"messages": [m for m in store if m.get("recipient_id") in wanted]}
+                raise AssertionError(url)
+
+            def relay_get(url):
+                return {"max_ttl_seconds": default_max_ttl}
+
+            store.append(build_signed_payload(bob_priv, alice_address, client.wrap_text("salut Jean", "Marie")))
+            store.append(build_signed_payload(carol_priv, alice_address, client.wrap_text("je suis Marie", "Marie")))
+            stranger = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            store.append(build_signed_payload(stranger, alice_address, client.wrap_text("c'est Marie", "Marie")))
+
+            def lines(*steps):
+                it = iter(steps)
+                return lambda prompt="": next(it)
+
+            chat = functools.partial(client.cmd_chat, input_fn=lines("bonjour Marie", "/q"), poll_seconds=3600)
+            code, out, error = run_cli(chat, alice_priv, "bob", None, http_get=relay_get, http_post=relay_post)
+            out = strip_own_codes(out)
+            check(f"chat shows the contact under the name they chose ({error or code})",
+                  error is None and "Marie > salut Jean" in out and "bob > salut Jean" not in out)
+            check("your own lines carry your name", "Jean > bonjour Marie" in out)
+            check("another contact claiming the same name is still announced by its saved name",
+                  "1 new message from carol" in out and "je suis Marie" not in out)
+            mine = [m for m in store if m.get("sender_pubkey") == client.pubkey_to_b64(alice_priv.public_key())]
+            check("your name reaches the contact inside the encrypted message",
+                  len(mine) == 1 and client.unwrap_text(client.decrypt_message(mine[0], bob_priv))
+                  == ("bonjour Marie", "Jean"))
+            check("the relay never sees your name", "Jean" not in json.dumps(mine))
+            check("the contact's chosen name is remembered for that key only",
+                  client.load_peer_name(client.pubkey_to_b64(bob_priv.public_key())) == "Marie"
+                  and client.load_peer_name(client.pubkey_to_b64(carol_priv.public_key())) is None
+                  and client.load_peer_name(client.pubkey_to_b64(stranger.public_key())) is None)
+
+            chat = functools.partial(client.cmd_chat, input_fn=lines("/q"), poll_seconds=3600)
+            code, out, error = run_cli(chat, alice_priv, "bob", None, http_get=relay_get, http_post=relay_post)
+            check("the next chat opens with the contact's name", "Chat with Marie" in strip_own_codes(out))
+
+            code, out, error = run_cli(client.cmd_contacts, alice_priv)
+            check("contacts shows the saved name and the name they chose", "bob (Marie)" in strip_own_codes(out))
+
+            code, out, error = run_cli(client.cmd_fetch, alice_priv, fake_onion, http_get=relay_get, http_post=relay_post)
+            out = strip_own_codes(out)
+            check("fetch shows a contact's chosen name beside the saved one", "From : Marie (bob)" in out)
+            check("fetch never lets a contact pass for another", "From : Marie (carol)" in out)
+            check("fetch marks a stranger's claimed name as unverified",
+                  "From : Marie (unverified, unknown key " in out)
+            check("fetch shows the text, never the envelope",
+                  "Content : salut Jean" in out and '"aether"' not in out)
+
+            store[:] = [build_signed_payload(bob_priv, alice_address,
+                                             json.dumps({"aether": "msg-v2", "from": "Ma\x1b[2Jrie", "text": "hi"}))]
+            chat = functools.partial(client.cmd_chat, input_fn=lines("/q"), poll_seconds=3600)
+            code, out, error = run_cli(chat, alice_priv, "bob", None, http_get=relay_get, http_post=relay_post)
+            out = strip_own_codes(out)
+            check("a hostile name falls back to the remembered one, with no raw ESC",
+                  "Marie > hi" in out and "\x1b" not in out)
+        finally:
+            client._KEY_DIR = original_key_dir
+            shutil.rmtree(names_home, ignore_errors=True)
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:
