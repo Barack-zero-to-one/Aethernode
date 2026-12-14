@@ -767,6 +767,17 @@ def message_exists(db: sqlite3.Connection, db_lock: threading.Lock, signature: s
         ).fetchone() is not None
 
 
+def _canonical_expires_at(expires_at: str) -> str:
+    """
+    The expires_at column is compared as TEXT against an extended-format UTC
+    "now" (in /fetch and the cleanup sweep). fromisoformat also accepts basic
+    ("20270102T120000Z"), ISO-week and space-separated spellings, which sort
+    wrongly as TEXT, so the column always stores one canonical spelling. The
+    signed payload keeps the sender's original string.
+    """
+    return datetime.fromisoformat(expires_at).astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
 def insert_message_and_maybe_gossip(
     db: sqlite3.Connection,
     db_lock: threading.Lock,
@@ -822,7 +833,7 @@ def insert_message_and_maybe_gossip(
                 "INSERT INTO messages (recipient_id, sender_pubkey, signature, payload, expires_at, received_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (recipient_id, payload["sender_pubkey"], payload["signature"], json.dumps(payload),
-                 payload["expires_at"], received_at),
+                 _canonical_expires_at(payload["expires_at"]), received_at),
             )
             db.commit()
     except sqlite3.IntegrityError:
