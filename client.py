@@ -1209,10 +1209,10 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
     # above the chat; it prints under the same lock as the chat itself.
     shown = _safe_display(session.peer or name)
     header = banner.StickyHeader(sys.stdout, session.lock, f"Chat with {shown}", tick=header_tick)
-    if not header.start():
-        print(f"{BOLD}{CYAN}  AetherNode — Chat with {shown}{RESET}")
-    else:
+    if header.start():
         session.on_peer_name = lambda chosen: setattr(header, "title", f"Chat with {_safe_display(chosen)}")
+    else:
+        print(f"{BOLD}{CYAN}  AetherNode — Chat with {shown}{RESET}")
         print(f"  {DIM}Type a message and press Enter. Empty line: refresh. /q: quit.{RESET}")
         print(f"  {'─' * 50}")
     session.refresh()

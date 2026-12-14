@@ -1547,6 +1547,8 @@ def main() -> int:
                   all(any(row in visible(r) for row in head_rows) for r in redraws)
                   and not any(row in visible(ln) and ("@@" in visible(ln) or "::" in visible(ln))
                               for r in redraws for ln in re.split(r"\x1b\[[0-9]+;1H", r) for row in head_rows))
+            check("with the header, the help is in the header, not printed again below it",
+                  "Type a message and press Enter. Empty line: refresh." not in visible(out))
             check("the header credits BARACK OS in green and shows the bitcoin line",
                   any(any(gr in r for gr in banner.GREENS) and "coded by BARACK OS" in visible(r) for r in redraws)
                   and any(honest in visible(r) for r in redraws))
@@ -1674,6 +1676,8 @@ def main() -> int:
             check(f"chat shows the contact under the name they chose ({error or code})",
                   error is None and "Marie > salut Jean" in out and "bob > salut Jean" not in out)
             check("your own lines carry your name", "Jean > bonjour Marie" in out)
+            check("a chat without the animated header still prints how to use it",
+                  "Type a message and press Enter. Empty line: refresh." in out)
             check("another contact claiming the same name is still announced by its saved name",
                   "1 new message from carol" in out and "je suis Marie" not in out)
             mine = [m for m in store if m.get("sender_pubkey") == client.pubkey_to_b64(alice_priv.public_key())]
