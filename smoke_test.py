@@ -864,6 +864,129 @@ def main() -> int:
     check("canonical form used for comparison is extended ISO with microseconds",
           canonical_exp.endswith(".000000+00:00"))
 
+    # ─── 14. Client facing a malicious relay ────────────────────────────────
+    # Everything a relay returns is attacker-controlled from the client's
+    # point of view: /health's max_ttl_seconds drove an unbounded HMAC loop,
+    # responses were read with no size limit, and malformed 'messages'
+    # entries crashed cmd_fetch with a traceback.
+    print("\n[14] Client vs malicious relay (bounded work, no crash)")
+    import contextlib
+    import io
+    import time
+
+    fake_onion = "http://" + "a" * 56 + ".onion"
+
+    class _FakeResp:
+        def __init__(self, data):
+            self.data = data
+            self.read_sizes = []
+
+        def read(self, n=-1):
+            self.read_sizes.append(n)
+            return self.data if n is None or n < 0 else self.data[:n]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _FakeOpener:
+        def __init__(self, resp):
+            self.resp = resp
+
+        def open(self, req, timeout=None):
+            return self.resp
+
+    original_get_opener = client._get_opener
+    original_limit = getattr(client, "_MAX_RESPONSE_BYTES", None)
+    try:
+        client._MAX_RESPONSE_BYTES = 1000
+        cases = {
+            "oversized body": (b'{"a":"' + b"x" * 5000 + b'"}', "Relay response exceeds 1000 bytes"),
+            "invalid JSON": (b"not json", "Relay returned invalid JSON"),
+            "JSON array instead of object": (b"[1,2]", "Relay returned a JSON value that is not an object"),
+        }
+        for label, (data, expected) in cases.items():
+            for fn_name, call in (("_http_get", lambda: client._http_get(fake_onion + "/health")),
+                                  ("_http_post", lambda: client._http_post(fake_onion + "/fetch", {"ids": []}))):
+                resp = _FakeResp(data)
+                client._get_opener = lambda resp=resp: _FakeOpener(resp)
+                try:
+                    call()
+                    outcome = "no error"
+                except ConnectionError as exc:
+                    outcome = str(exc)
+                except Exception as exc:
+                    outcome = f"unhandled {type(exc).__name__}"
+                check(f"{fn_name} with {label} -> ConnectionError '{expected}' (got {outcome!r})",
+                      outcome == expected)
+                if label == "oversized body":
+                    check(f"{fn_name} never asks for an unbounded read (sizes {resp.read_sizes})",
+                          resp.read_sizes and all(isinstance(n, int) and 0 <= n <= 1001 for n in resp.read_sizes))
+        resp = _FakeResp(b'{"status":"ok"}')
+        client._get_opener = lambda: _FakeOpener(resp)
+        check("_http_get nominal JSON object still returned", client._http_get(fake_onion + "/health") == {"status": "ok"})
+    finally:
+        client._get_opener = original_get_opener
+        if original_limit is None:
+            if hasattr(client, "_MAX_RESPONSE_BYTES"):
+                del client._MAX_RESPONSE_BYTES
+        else:
+            client._MAX_RESPONSE_BYTES = original_limit
+
+    def run_fetch(health, fetch_result):
+        """Run the real cmd_fetch against a fake relay; return (exit_code, stdout, error, seconds, posted)."""
+        posted = []
+        original_get, original_post = client._http_get, client._http_post
+        client._http_get = lambda url: health
+        client._http_post = lambda url, body: (posted.append(body), fetch_result)[1]
+        out = io.StringIO()
+        code, error = 0, None
+        started = time.monotonic()
+        try:
+            with contextlib.redirect_stdout(out):
+                client.cmd_fetch(recipient_priv, fake_onion)
+        except SystemExit as exc:
+            code = exc.code
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            client._http_get, client._http_post = original_get, original_post
+        return code, out.getvalue(), error, time.monotonic() - started, posted
+
+    good_msg = build_signed_payload(sender_priv, recipient_pub_b64, "hello from a real sender")
+
+    code, out, error, secs, posted = run_fetch({"max_ttl_seconds": default_max_ttl}, {"messages": [good_msg]})
+    check("nominal fetch still decrypts a real message",
+          error is None and code == 0 and "hello from a real sender" in out)
+
+    code, out, error, secs, posted = run_fetch({"max_ttl_seconds": 10 ** 15}, {"messages": []})
+    ids_sent = len(posted[0]["ids"]) if posted else None
+    check(f"huge max_ttl_seconds is clamped: bounded time ({secs:.2f}s), 367 ids sent (got {ids_sent}), no crash",
+          error is None and secs < 5 and ids_sent == 367)
+
+    for label, bad in {"string": "30", "bool": True, "negative": -5, "zero": 0, "float": 1.5, "null": None}.items():
+        code, out, error, secs, posted = run_fetch({"max_ttl_seconds": bad}, {"messages": []})
+        check(f"max_ttl_seconds {label} -> exit 1 with a clear error, no traceback ({error or code})",
+              error is None and code == 1 and "Relay reported an invalid max_ttl_seconds" in out and not posted)
+
+    code, out, error, secs, posted = run_fetch({}, {"messages": []})
+    check("missing max_ttl_seconds still falls back to the default window",
+          error is None and code == 0 and posted and len(posted[0]["ids"]) == 32)
+
+    for label, bad in {"string": "abc", "object": {"x": 1}, "null": None, "int": 7}.items():
+        code, out, error, secs, posted = run_fetch({"max_ttl_seconds": default_max_ttl}, {"messages": bad})
+        check(f"'messages' as {label} -> exit 1 with a clear error, no traceback ({error or code})",
+              error is None and code == 1 and "Relay returned a malformed 'messages' field" in out)
+
+    malformed_items = [42, "text", None, ["list"], {"sender_pubkey": 123, "timestamp": 5, "signature": 9}]
+    code, out, error, secs, posted = run_fetch({"max_ttl_seconds": default_max_ttl},
+                                               {"messages": malformed_items + [good_msg]})
+    check(f"malformed message entries are skipped without crashing ({error or code})",
+          error is None and code == 0 and out.count("Malformed message skipped") == len(malformed_items))
+    check("...and the valid message after them is still decrypted", "hello from a real sender" in out)
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:
