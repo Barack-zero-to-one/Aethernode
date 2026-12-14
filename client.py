@@ -593,10 +593,12 @@ def _http_get(url: str) -> dict:
 
 # ─── Banner ───────────────────────────────────────────────────────────────────
 
-def show_banner(stream=None, sleep=time.sleep, size=None) -> None:
+def show_banner(stream=None, sleep=time.sleep, size=None, manifesto: bool = False, name=None,
+                short_line: bool = False) -> None:
     """The intro banner (see banner.py). Shown by register and chat only;
     send, fetch and delete stay plain for scripts."""
-    banner.play_intro(stream or sys.stdout, sleep=sleep, size=size)
+    banner.play_intro(stream or sys.stdout, sleep=sleep, size=size, manifesto=manifesto, name=name,
+                      short_line=short_line)
 
 
 # ─── Command: register ────────────────────────────────────────────────────────
@@ -624,7 +626,8 @@ def cmd_register(private_key):
     given this address (in person, e.g. by QR) can reach the inbox.
     """
     address = my_address(private_key)
-    show_banner()
+    show_banner(manifesto=True, name=load_profile_name())
+    _mark_intro_seen()
     print(f"\n{BOLD}{CYAN}  ╔══════════════════════════════════════╗{RESET}")
     print(f"{BOLD}{CYAN}  ║       AetherNode Identity            ║{RESET}")
     print(f"{BOLD}{CYAN}  ╚══════════════════════════════════════╝{RESET}")
@@ -959,6 +962,80 @@ def _saved_relay():
         return None
 
 
+# ─── Profile: your name, kept on this machine only ────────────────────────────
+
+_NAME_RULE = "Your name must be 1 to 32 visible characters."
+
+
+def _valid_name(raw) -> str | None:
+    """The trimmed name, or None if it is empty, too long, or holds control,
+    format (bidi) or other invisible characters."""
+    if not isinstance(raw, str):
+        return None
+    name = raw.strip()
+    if not 1 <= len(name) <= 32:
+        return None
+    if any(unicodedata.category(ch)[0] in ("C", "Z") and ch != " " for ch in name):
+        return None
+    return name
+
+
+def load_profile_name():
+    try:
+        return _valid_name(_read_json_file(_config_file()).get("name"))
+    except ValueError:
+        return None
+
+
+def _interactive(stdin=None, stdout=None) -> bool:
+    stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
+    try:
+        return bool(stdin.isatty() and stdout.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def ensure_name(input_fn=input):
+    """Ask for the user's name once and keep it in config.json. It is only
+    shown on this machine (welcome, chat label) and never sent anywhere."""
+    name = load_profile_name()
+    if name:
+        return name
+    for _ in range(5):
+        try:
+            answer = input_fn("  What's your name? ")
+        except (EOFError, KeyboardInterrupt):
+            return None
+        name = _valid_name(answer)
+        if name:
+            try:
+                config = _read_json_file(_config_file())
+            except ValueError:
+                config = {}
+            config["name"] = name
+            _write_json_file(_config_file(), config)
+            return name
+        print(f"  {YELLOW}{_NAME_RULE}{RESET}")
+    return None
+
+
+def _intro_seen() -> bool:
+    try:
+        return bool(_read_json_file(_config_file()).get("intro_seen"))
+    except ValueError:
+        return False
+
+
+def _mark_intro_seen() -> None:
+    try:
+        config = _read_json_file(_config_file())
+        if not config.get("intro_seen"):
+            config["intro_seen"] = True
+            _write_json_file(_config_file(), config)
+    except (ValueError, OSError):
+        pass
+
+
 class _ChatSession:
     """Shows new verified messages from one contact; others are announced."""
 
@@ -970,6 +1047,7 @@ class _ChatSession:
         self.address = address
         self.seen = set()
         self.lock = threading.Lock()
+        self.me = load_profile_name() or "me"
 
     def say(self, line: str) -> None:
         with self.lock:
@@ -1017,7 +1095,7 @@ class _ChatSession:
         except (ValueError, ConnectionError) as exc:
             self.say(f"  {RED}✗ not sent: {_safe_display(exc)}{RESET}")
             return
-        self.say(f"  {GREEN}me >{RESET} {_safe_display(text, multiline=True)}")
+        self.say(f"  {GREEN}{_safe_display(self.me)} >{RESET} {_safe_display(text, multiline=True)}")
 
 
 def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds=None,
@@ -1043,7 +1121,9 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
     if poll_seconds is None:
         poll_seconds = max(5, _env_int("AETHER_POLL_SECONDS", DEFAULT_POLL_SECONDS))
 
-    show_banner(sleep=sleep)
+    first = not _intro_seen()
+    show_banner(sleep=sleep, manifesto=first, name=load_profile_name(), short_line=not first)
+    _mark_intro_seen()
     session = _ChatSession(private_key, relay_url, name, contacts[name])
     # On a large enough terminal the coin keeps spinning in a header pinned
     # above the chat; it prints under the same lock as the chat itself.
@@ -1243,6 +1323,9 @@ examples:
 
     # Bootstrap identity — generates keys on first launch, silent on subsequent runs
     private_key = load_or_generate_identity(args.key_passphrase_env)
+
+    if args.command in ("register", "chat") and _interactive():
+        ensure_name()
 
     if args.command == "register":
         cmd_register(private_key)
