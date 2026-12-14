@@ -619,3 +619,152 @@ class StickyHeader:
                 self.stream.write(f"\x1b[r\x1b[{self.size[1]};1H\n")
                 self.stream.flush()
             self._region_set = False
+
+
+# ─── Motion for the other commands ────────────────────────────────────────────
+# Small pieces the client uses on a real terminal only (see animated()):
+# a spinner for slow steps, a celebrated result line, a decoded reveal for
+# the address, typed text and a table drawn row by row. Callers keep their
+# plain output for anything that is not a terminal.
+
+SPIN_UNICODE = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPIN_ASCII = "|/-\\"
+
+
+def animated(stream) -> bool:
+    """True on a real terminal with color and animation allowed."""
+    return _allowed(stream)[1]
+
+
+class Spinner:
+    """One line that spins while a step runs, then turns into a tick (or a
+    cross). Shown at least `min_seconds` so even a fast step is seen; draws
+    under `lock` when the line is shared with other printers (the chat)."""
+
+    def __init__(self, stream, label: str, lock=None, tick: float = 0.08, min_seconds: float = 0.25):
+        self.stream, self.label, self.tick, self.min_seconds = stream, label, tick, min_seconds
+        self.lock = lock or threading.Lock()
+        self.unicode_ok = _unicode_ok(stream)
+        self.frames = SPIN_UNICODE if self.unicode_ok else SPIN_ASCII
+        self._stop = threading.Event()
+        self._thread = None
+        self._i = 0
+        self._t0 = 0.0
+
+    def draw(self) -> None:
+        """Redraw the spinner on the current line (callers hold the lock)."""
+        frame = self.frames[self._i % len(self.frames)]
+        self.stream.write(f"\r\x1b[2K  {GREEN}{frame}{RESET} {GREY}{self.label}{RESET}")
+        self.stream.flush()
+
+    def start(self) -> "Spinner":
+        self._t0 = time.monotonic()
+        with self.lock:
+            self.draw()
+        self._thread = threading.Thread(target=self._run, name="aether-spinner", daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.tick):
+            with self.lock:
+                self._i += 1
+                try:
+                    self.draw()
+                except (OSError, ValueError):
+                    return
+
+    def finish(self, ok: bool = True, note: str = "", clear: bool = False) -> None:
+        left = self.min_seconds - (time.monotonic() - self._t0)
+        if ok and left > 0:
+            time.sleep(left)
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        tick = "✓" if self.unicode_ok else "+"
+        cross = "✗" if self.unicode_ok else "x"
+        with self.lock:
+            if clear:
+                self.stream.write("\r\x1b[2K")
+            else:
+                mark = f"{GREEN}{tick}{RESET}" if ok else f"{RED}{cross}{RESET}"
+                self.stream.write(f"\r\x1b[2K  {mark} {self.label}{(' ' + note) if note else ''}\n")
+            self.stream.flush()
+
+
+def celebrate(stream, text: str, sleep=time.sleep, frames: int = 8) -> None:
+    """A result line with sparks twinkling around it, ending with a ₿."""
+    uni = _unicode_ok(stream)
+    sign = "₿" if uni else "B"
+    sparks = ("✦", "✧", "·", "✧") if uni else ("*", "+", ".", "+")
+    for k in range(frames):
+        a, b = sparks[k % len(sparks)], sparks[(k + 2) % len(sparks)]
+        stream.write(f"\r\x1b[2K  {BRIGHT}{a}{RESET} {GREEN}{BOLD}{text}{RESET} {BRIGHT}{b}{RESET}")
+        stream.flush()
+        sleep(0.05)
+    stream.write(f"\r\x1b[2K  {GREEN}{BOLD}{text}{RESET}  {GOLD}{sign}{RESET}\n")
+    stream.flush()
+
+
+def reveal(stream, text: str, color: str = None, sleep=time.sleep, frames: int = 14) -> None:
+    """Decode `text` in place (noise settling into the real characters), on
+    one physical line however the terminal wraps it, so it copies whole."""
+    color = color or GREEN
+    cols = max(terminal_size().columns, 20)
+    rows = -(-(len(text) + 2) // cols)
+    stream.write("\n" * rows + f"\x1b[{rows}F\x1b7")
+    rng = random.Random(7)
+    thresholds = _thresholds([text], 11)[0]
+    for k in range(frames):
+        progress = (k + 1) / frames * 1.15
+        stream.write("\x1b8  " + _decode(text, thresholds, progress, rng, True, color, GREY))
+        stream.flush()
+        sleep(0.04)
+    stream.write(f"\x1b8  {color}{text}{RESET}\n")
+    stream.flush()
+
+
+def typewrite(stream, prefix: str, text: str, suffix: str = "", sleep=time.sleep, seconds: float = 0.3) -> None:
+    """Write prefix, then `text` in a few quick bursts, then suffix and a
+    newline. `text` must already be safe to display."""
+    stream.write(prefix)
+    steps = max(1, min(len(text), 12))
+    size = -(-len(text) // steps) if text else 0
+    for i in range(0, len(text), size or 1):
+        stream.write(text[i:i + size])
+        stream.flush()
+        sleep(seconds / steps)
+    stream.write(suffix + "\n")
+    stream.flush()
+
+
+def table(stream, rows: list, sleep=time.sleep) -> None:
+    """A rounded two-column table drawn row by row. Cells must already be
+    safe to display."""
+    uni = _unicode_ok(stream)
+    h, v = ("─", "│") if uni else ("-", "|")
+    tl, tm, tr, bl, bm, br = ("╭", "┬", "╮", "╰", "┴", "╯") if uni else ("+",) * 6
+    w0 = max(len(a) for a, _ in rows) + 2
+    w1 = max(len(b) for _, b in rows) + 2
+    stream.write(f"  {GREY}{tl}{h * w0}{tm}{h * w1}{tr}{RESET}\n")
+    for a, b in rows:
+        stream.write(f"  {GREY}{v}{RESET} {BOLD}{a.ljust(w0 - 1)}{RESET}{GREY}{v}{RESET} "
+                     f"{GREY}{b.ljust(w1 - 1)}{RESET}{GREY}{v}{RESET}\n")
+        stream.flush()
+        sleep(0.05)
+    stream.write(f"  {GREY}{bl}{h * w0}{bm}{h * w1}{br}{RESET}\n")
+    stream.flush()
+
+
+def card_top(stream, title: str, width: int = 50) -> str:
+    h, tl = ("─", "╭") if _unicode_ok(stream) else ("-", "+")
+    return f"  {BOLD}{CYAN}{tl}{h} {title} {h * max(2, width - len(title) - 3)}{RESET}"
+
+
+def card_side(stream) -> str:
+    return f"{CYAN}{'│' if _unicode_ok(stream) else '|'}{RESET} "
+
+
+def card_bottom(stream, width: int = 50) -> str:
+    h, bl = ("─", "╰") if _unicode_ok(stream) else ("-", "+")
+    return f"  {CYAN}{bl}{h * width}{RESET}"
