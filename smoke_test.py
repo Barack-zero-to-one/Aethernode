@@ -1423,6 +1423,14 @@ def main() -> int:
         check("after the last redraw: coin, title, bitcoin line and the welcome",
               COIN in final and all(row in final for row in title_rows) and honest in final
               and "Welcome, Barack." in final)
+        clear = out.rfind("\x1b[2J")
+        check("when the intro ends it pauses, then clears the screen so the app starts clean",
+              moves and clear > moves[-1].start() and "\x1b[H" in out[clear:]
+              and visible(out[clear:]).strip() == "" and sleeps and sleeps[-1] >= 1.0)
+        for label, stream_, env_ in (("not a terminal", io.StringIO(), {}),
+                                     ("AETHER_NO_ANIMATION", FakeTTY(), {"AETHER_NO_ANIMATION": "1"})):
+            out_, _ = run_banner(stream_, env_, manifesto=True, name="Barack")
+            check(f"{label}: the intro stays on screen (no clear)", "\x1b[2J" not in out_ and "Welcome, Barack." in out_)
 
         # ── fallbacks ──
         out, _ = run_banner(io.StringIO(), {}, size=(50, 40), manifesto=True, name="Barack")

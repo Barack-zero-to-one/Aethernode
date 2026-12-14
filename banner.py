@@ -509,6 +509,9 @@ def play_intro(stream, sleep=time.sleep, size=None, manifesto: bool = False, nam
             sleep(0.3)
         stream.write("\n")
         _play(stream, 44, lambda k: _show_lines(lay, k, color, rng, t_title, name), sleep, 0.05, animate, lay.rows)
+        if animate:  # let it sink in, then give the app a clean screen
+            sleep(1.2)
+            stream.write("\x1b[2J\x1b[H")
         if short_line:
             stream.write("\n" + lay.pad(len(CHAT_LINE)) + ((GREY + CHAT_LINE + RESET) if color else CHAT_LINE) + "\n")
     finally:
