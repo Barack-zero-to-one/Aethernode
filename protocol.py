@@ -10,6 +10,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import os
 from datetime import datetime, timezone
 
 # Every plaintext is padded to one of these sizes before AES-256-GCM
@@ -28,6 +29,42 @@ _LARGEST_CIPHERTEXT_BYTES = PAD_BUCKETS[-1] + 16  # + AES-GCM authentication tag
 _LARGEST_CIPHERTEXT_B64_BYTES = 4 * ((_LARGEST_CIPHERTEXT_BYTES + 2) // 3)
 _JSON_FIELD_OVERHEAD_BYTES = 1_320
 MAX_PUBLISH_BODY_BYTES = _LARGEST_CIPHERTEXT_B64_BYTES + _JSON_FIELD_OVERHEAD_BYTES
+
+
+def decode_canonical_b64(value) -> bytes:
+    """
+    Decode `value` only if it is the one canonical standard-base64 spelling
+    of its bytes (exactly what base64.b64encode produces). 'signature' is
+    excluded from the signed form but used verbatim for dedup and deletion,
+    so a lenient decode would let anyone re-spell a signature (stray
+    characters, extra padding, non-zero padding bits) and have the relay
+    treat a deleted or already-stored message as new. Raises ValueError.
+    """
+    if not isinstance(value, str):
+        raise ValueError("base64 value must be a string")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except binascii.Error as exc:
+        raise ValueError(f"invalid base64: {exc}") from exc
+    if base64.b64encode(raw).decode() != value:
+        raise ValueError("non-canonical base64 encoding")
+    return raw
+
+def write_private_file(path, data: bytes) -> None:
+    """
+    Write `data` to `path` so the file is owner-only (0600) from the moment
+    it holds any byte: created with mode 0600 instead of the umask default,
+    and an already existing file (possibly 0644) is narrowed with fchmod
+    BEFORE being truncated and rewritten. Shared by client.py and gossip.py,
+    which must not import each other. POSIX modes do not exist on Windows,
+    where the mode argument is ignored.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fh.fileno(), 0o600)
+        fh.truncate(0)
+        fh.write(data)
 
 
 # ─── Secret Inbox Addresses (rotating, unaddressable by strangers) ───────────
