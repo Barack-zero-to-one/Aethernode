@@ -2562,6 +2562,159 @@ def main() -> int:
         client._KEY_DIR = original_key_dir
         shutil.rmtree(seen_home, ignore_errors=True)
 
+    # ─── 25. One-file Windows launcher (embedded Tor, first run) ───────────
+    # The double-click entry point starts its own hidden Tor, keeps the relay
+    # baked into the build, and walks a first-time user from their name to a
+    # chat. A fake tor (a tiny Python script) stands in for the real one.
+    print("\n[25] One-file launcher (embedded Tor, first run)")
+    try:
+        import launcher
+    except ImportError as exc:
+        launcher = None
+        check(f"launcher module exists ({exc})", False)
+    if launcher is not None:
+        import subprocess
+        fake_dir = Path(tempfile.mkdtemp(prefix="aether-faketor-"))
+
+        def fake_tor(body):
+            script = fake_dir / f"tor_{len(list(fake_dir.iterdir()))}.py"
+            script.write_text("import sys, time\n" + body, encoding="utf-8")
+            return [sys.executable, "-u", str(script)]
+
+        data_dir = fake_dir / "Jean Paul" / "tor"
+        port = launcher.free_port()
+        args = launcher.tor_args("tor.exe", port, data_dir)
+        check(f"Tor listens on 127.0.0.1 only, on the chosen port {port}, never 9050",
+              f"127.0.0.1:{port}" in args and port != 9050
+              and not any("0.0.0.0" in a for a in args))
+        check("Tor keeps its data in the given folder, even with a space in the path",
+              args[args.index("--DataDirectory") + 1] == str(data_dir))
+        check("Tor exits on its own if the launcher dies",
+              args[args.index("__OwningControllerProcess") + 1] == str(os.getpid()))
+
+        ok_body = ("for p in (5, 45, 100):\n"
+                   "    print(f'Dec 14 [notice] Bootstrapped {p}% (x): step', flush=True)\n"
+                   "time.sleep(60)\n")
+        out = io.StringIO()
+        tor = launcher.TorProcess(fake_tor(ok_body), timeout=20, out=out)
+        try:
+            tor.start()
+            check("start returns once Tor reports 100%", tor.process.poll() is None)
+            check("progress is shown in French with each step",
+                  "Connexion au réseau Tor" in out.getvalue() and "45 %" in out.getvalue()
+                  and "100 %" in out.getvalue())
+        finally:
+            tor.stop()
+        check("stop() really ends the Tor process", tor.process.poll() is not None)
+
+        never = fake_tor("print('Dec 14 [notice] Bootstrapped 5% (x): step', flush=True)\ntime.sleep(60)\n")
+        tor = launcher.TorProcess(never, timeout=1.5, out=io.StringIO())
+        started = time.monotonic()
+        try:
+            tor.start()
+            message = None
+        except launcher.TorError as exc:
+            message = str(exc)
+        check(f"a Tor that never finishes gives the exact message after the delay ({message})",
+              message == "Impossible de joindre le réseau Tor. Vérifie ta connexion Internet et relance."
+              and time.monotonic() - started < 10)
+        check("...and no Tor process is left running", tor.process.poll() is not None)
+
+        tor = launcher.TorProcess(fake_tor("print('[err] could not bind', flush=True)\nsys.exit(1)\n"),
+                                  timeout=20, out=io.StringIO())
+        try:
+            tor.start()
+            message = None
+        except launcher.TorError as exc:
+            message = str(exc)
+        check(f"a Tor that stops at once gives a clear message ({message})",
+              message == "Tor s'est arrêté avant d'être prêt.")
+
+        tor = launcher.TorProcess(fake_tor(ok_body), timeout=20, out=io.StringIO())
+        try:
+            with tor:
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        check("Tor is stopped even when the app fails", tor.process.poll() is not None)
+
+        # ── first run, with scripted answers ──
+        run_home = Path(tempfile.mkdtemp(prefix="aether-launch-"))
+        original_key_dir = client._KEY_DIR
+        client._KEY_DIR = run_home
+        me, friend = sender_priv, recipient_priv
+        friend_code = client.my_address(friend)
+        try:
+            opened, copied = [], []
+
+            def fake_chat(private_key, name, relay=None, **kw):
+                opened.append(name)
+
+            def run_flow(*answers, clipboard=lambda text: (copied.append(text), True)[1]):
+                feed = iter(answers)
+
+                def answer(prompt=""):
+                    try:
+                        return next(feed)
+                    except StopIteration:
+                        raise EOFError
+                out = io.StringIO()
+                error = None
+                try:
+                    with contextlib.redirect_stdout(out):
+                        launcher.run(me, input_fn=answer, chat=fake_chat, clipboard=clipboard)
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+                return strip_own_codes(out.getvalue()), error
+
+            out, error = run_flow("Jean", "pas un code", client.my_address(me), friend_code, "Ami")
+            check(f"first run asks the name, then shows my code ({error})",
+                  error is None and "Ton code, à envoyer par WhatsApp" in out
+                  and client.my_address(me) in out)
+            check("my code is copied to the clipboard", copied == [client.my_address(me)]
+                  and "Copié" in out)
+            check("the fingerprint to compare on the phone is shown",
+                  client.address_fingerprint(client.my_address(me)) in out)
+            check("an invalid code is refused, then my own code, without closing",
+                  "Ce code n'est pas valide" in out
+                  and "C'est ton propre code : colle celui de ton ami." in out)
+            check("the friend is saved and the chat opens with them",
+                  client.load_contacts() == {"Ami": friend_code} and opened == ["Ami"])
+            check("the name was saved", client.load_profile_name() == "Jean")
+
+            opened.clear()
+            out, error = run_flow()
+            check(f"second run with one contact opens the chat at once, no question ({error})",
+                  error is None and opened == ["Ami"] and "Colle le code" not in out)
+
+            shutil.rmtree(run_home)
+            run_home.mkdir()
+            opened.clear()
+
+            def broken_clipboard(text):
+                raise OSError("no clipboard")
+            out, error = run_flow("Jean", friend_code, "bad name!", "Ami", clipboard=broken_clipboard)
+            check(f"a broken clipboard blocks nothing: the code stays on screen ({error})",
+                  error is None and client.my_address(me) in out and opened == ["Ami"])
+            check("an invalid first name is refused and asked again",
+                  "Le prénom doit faire" in out and client.load_contacts() == {"Ami": friend_code})
+
+            # ── relay baked into the build ──
+            shutil.rmtree(run_home)
+            run_home.mkdir()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                launcher.ensure_relay(fake_onion)
+            check("the baked-in relay is saved on first run", client._saved_relay() == fake_onion)
+            other = "http://" + "b" * 56 + ".onion"
+            with contextlib.redirect_stdout(out):
+                launcher.ensure_relay(other)
+            check("a relay already set is not replaced", client._saved_relay() == fake_onion)
+        finally:
+            client._KEY_DIR = original_key_dir
+            shutil.rmtree(run_home, ignore_errors=True)
+            shutil.rmtree(fake_dir, ignore_errors=True)
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:

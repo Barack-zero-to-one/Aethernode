@@ -99,6 +99,17 @@ AETHER_HOME=~/.aether_bob python client.py fetch http://<56charbase32>.onion
 
 On Windows, replace `AETHER_HOME=~/.aether_bob` with `set AETHER_HOME=%USERPROFILE%\.aether_bob` before the command.
 
+### Windows in one file (nothing to install)
+
+For people who should not have to install Python or Tor, `packaging/build_windows.py` builds a single `AetherNode.exe` of about 20 MB, small enough to send over WhatsApp as `AetherNode.zip`. It ships the official Tor Expert Bundle, pinned to one version and refused unless its SHA-256 matches the value published by the Tor Project, and it carries the relay given at build time:
+
+```bash
+pip install -r requirements.txt -r requirements-build.txt
+python packaging/build_windows.py --relay http://<56charbase32>.onion
+```
+
+A double-click starts a hidden, client-only Tor on a random local port (never 9050, so an existing Tor is not disturbed), with its data in `%LOCALAPPDATA%\AetherNode\tor`, and stops it when the window closes. The first run asks for a name, shows the user's code with its fingerprint and copies the code for WhatsApp, then asks for the friend's code and first name and opens the chat; later runs open the chat directly. The launcher's own texts are in French. The exe is not code-signed yet, so Windows shows "Windows protected your PC" the first time: choose "More info", then "Run anyway". The build prints the exe's SHA-256; compare it over the phone before running a copy you received, since a tampered copy passed around in a crisis is the real risk. `AetherNode.exe --self-test` checks that the embedded Tor starts, with the network off.
+
 ---
 
 ## Command Reference
