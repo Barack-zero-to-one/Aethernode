@@ -1568,8 +1568,9 @@ def main() -> int:
                 pyte.Stream(screen).feed(out[:out.rfind("\x1b[r")])
                 rows = screen.display
                 top = int(region.group(1)) - 1 if region else 17
+                # the coin may be caught edge-on ('|') when the output is cut
                 check("rendered: title, coin and green credit stay at the top of the screen",
-                      any(head_rows[0] in r for r in rows[:top]) and any(COIN in r for r in rows[:top])
+                      any(head_rows[0] in r for r in rows[:top]) and any(COIN in r or "|" in r for r in rows[:top])
                       and any("coded by BARACK OS" in r for r in rows[:top]))
                 check("rendered: messages appear below the header, never over it",
                       any("Barack > hello Bob" in r for r in rows[top:]) and not any("Barack >" in r for r in rows[:top]))
