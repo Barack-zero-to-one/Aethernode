@@ -987,6 +987,77 @@ def main() -> int:
           error is None and code == 0 and out.count("Malformed message skipped") == len(malformed_items))
     check("...and the valid message after them is still decrypted", "hello from a real sender" in out)
 
+    # ─── 15. Terminal escape injection in client output ─────────────────────
+    # Any sender controls the decrypted text and 'timestamp'; any relay
+    # controls error details and statuses. Printed raw, ANSI/C1 controls,
+    # carriage returns or bidi overrides could erase or forge client lines
+    # such as the green "Signature verified".
+    print("\n[15] Terminal escape injection (client output)")
+    import contextlib
+    import io
+
+    fake_onion = "http://" + "a" * 56 + ".onion"
+    own_codes = (client.GREEN, client.RED, client.YELLOW, client.CYAN, client.BOLD, client.DIM, client.RESET)
+
+    def strip_own_codes(text):
+        for code in own_codes:
+            text = text.replace(code, "")
+        return text
+
+    forbidden = {"ESC": "\x1b", "CR": "\r", "C1 CSI": "\x9b", "BEL": "\x07", "RLO": "‮", "LRI": "⁦"}
+
+    def capture(fn, *args, http_get=None, http_post=None):
+        original_get, original_post = client._http_get, client._http_post
+        if http_get:
+            client._http_get = http_get
+        if http_post:
+            client._http_post = http_post
+        out = io.StringIO()
+        error = None
+        try:
+            with contextlib.redirect_stdout(out):
+                fn(*args)
+        except SystemExit:
+            pass
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            client._http_get, client._http_post = original_get, original_post
+        return strip_own_codes(out.getvalue()), error
+
+    fake_status = "  ✓ Signature verified — message is authentic and unmodified"
+    hostile_text = ("hi\x1b[2K\x1b[1A\rcover\x9b31m\x07 ‮evil‬ ⁦x⁩\n" + fake_status)
+    hostile = build_signed_payload(sender_priv, recipient_pub_b64, hostile_text)
+    hostile["timestamp"] = "2026-01-01\x1b]0;pwned\x07\r\x1b[2K"
+    hostile["signature"] = client.sign_payload({k: v for k, v in hostile.items() if k != "signature"}, sender_priv)
+    friendly = build_signed_payload(sender_priv, recipient_pub_b64, "line one\nligne deux é 😀\ttab")
+
+    out, error = capture(client.cmd_fetch, recipient_priv, fake_onion,
+                         http_get=lambda url: {"max_ttl_seconds": default_max_ttl},
+                         http_post=lambda url, body: {"messages": [hostile, friendly]})
+    check(f"fetch with hostile content runs without error ({error})", error is None)
+    for name, char in forbidden.items():
+        check(f"fetch output contains no raw {name} from the network", char not in out)
+    genuine = [ln for ln in out.splitlines() if "Signature verified" in ln]
+    check("the injected fake status line stays visibly inside the message content",
+          any(ln.startswith("  │ ") for ln in genuine)
+          and sum(1 for ln in genuine if ln.startswith("  ✓ Signature verified")) == 2)
+    check("escaped controls stay visible as text (\\x1b shown literally)", "\\x1b" in out and "\\u202e" in out)
+    check("normal multi-line text, accents, emoji and tabs are still readable",
+          "line one" in out and "ligne deux é 😀\ttab" in out)
+
+    def failing_post(url, body):
+        raise ConnectionError("HTTP 400: \x1b[2J\x1b[Hfake prompt\r‮")
+
+    out, error = capture(client.cmd_delete, recipient_priv, fake_onion, "sig" * 10, http_post=failing_post)
+    check(f"delete error from the relay is printed without raw controls ({error})",
+          error is None and all(c not in out for c in forbidden.values()) and "fake prompt" in out)
+
+    out, error = capture(client.cmd_delete, recipient_priv, fake_onion, "sig" * 10,
+                         http_post=lambda url, body: {"status": "\x1b[32mdeleted\r"})
+    check(f"unexpected relay status is printed without raw controls ({error})",
+          error is None and all(c not in out for c in forbidden.values()))
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:

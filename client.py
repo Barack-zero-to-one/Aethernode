@@ -24,6 +24,7 @@ import os
 import re
 import socket
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -70,6 +71,33 @@ DEFAULT_MAX_TTL_SECONDS_FALLBACK = 30 * 24 * 3600
 _MAX_CLIENT_LOOKBACK_SECONDS = 365 * 24 * 3600
 _MAX_RESPONSE_BYTES = 256 * 1024 * 1024
 _MAX_ERROR_DETAIL_BYTES = 4096
+
+# ─── Untrusted Text Display ───────────────────────────────────────────────────
+# Decrypted text and 'timestamp' come from any sender; error details and
+# statuses come from the relay. Printed raw, ANSI/C1 control sequences,
+# carriage returns or bidi overrides could erase or forge this client's own
+# lines (such as the green "Signature verified"). Every network-derived
+# value goes through _safe_display before it is printed.
+_BIDI_CONTROLS = frozenset("\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_CONTENT_CONTINUATION = "\n  │ "
+
+
+def _safe_display(value, multiline: bool = False) -> str:
+    """Escape control and bidi characters so they show as visible text.
+    With multiline=True, newlines are kept but every continuation line is
+    prefixed so it stays visibly inside the message block."""
+    out = []
+    for ch in str(value):
+        if ch == "\t" or (ch == "\n" and multiline):
+            out.append(ch)
+        elif unicodedata.category(ch) == "Cc" or ch in _BIDI_CONTROLS:
+            code = ord(ch)
+            out.append(f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    text = "".join(out)
+    return text.replace("\n", _CONTENT_CONTINUATION) if multiline else text
+
 
 # ─── Terminal Colors (ANSI — no external dependencies) ───────────────────────
 GREEN  = "\033[92m"
@@ -624,7 +652,7 @@ def cmd_send(private_key, relay_url: str, recipient_b64: str, message: str, ttl_
         enc = encrypt_message(message, recipient_public_key)
     except ValueError as exc:
         print(f"{RED}failed{RESET}")
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
     print(f"{GREEN}done{RESET}")
 
@@ -650,11 +678,11 @@ def cmd_send(private_key, relay_url: str, recipient_b64: str, message: str, ttl_
     try:
         result = _http_post(f"{relay_url}/publish", payload)
         print(f"{GREEN}done{RESET}")
-        relay_id = result.get("id", "?")
+        relay_id = _safe_display(result.get("id", "?"))
         print(f"\n  {GREEN}{BOLD}✓ Message delivered  (relay ID: {relay_id}){RESET}\n")
     except ConnectionError as exc:
         print(f"{RED}failed{RESET}")
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
 
 
@@ -693,12 +721,12 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
     try:
         health = _http_get(f"{relay_url}/health")
     except ConnectionError as exc:
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
     try:
         max_ttl_seconds = _validated_max_ttl(health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK))
     except ValueError as exc:
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
 
     candidate_ids = _candidate_recipient_ids(my_pubkey_der, max_ttl_seconds)
@@ -706,7 +734,7 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
     try:
         result = _http_post(f"{relay_url}/fetch", {"ids": candidate_ids})
     except ConnectionError as exc:
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
 
     messages = result.get("messages", [])
@@ -730,8 +758,8 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
         sender_short = msg["sender_pubkey"][:24] + "..."
 
         print(f"  {BOLD}Message {idx}{RESET}")
-        print(f"  {DIM}From : {sender_short}{RESET}")
-        print(f"  {DIM}Time : {ts}{RESET}")
+        print(f"  {DIM}From : {_safe_display(sender_short)}{RESET}")
+        print(f"  {DIM}Time : {_safe_display(ts)}{RESET}")
 
         # Verify the sender's signature before trusting any content
         if verify_payload_signature(msg):
@@ -746,10 +774,10 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
         decrypted = False
         try:
             plaintext = decrypt_message(msg, private_key)
-            print(f"  {BOLD}Content :{RESET} {plaintext}")
+            print(f"  {BOLD}Content :{RESET} {_safe_display(plaintext, multiline=True)}")
             decrypted = True
         except Exception as exc:
-            print(f"  {RED}✗ Decryption failed (message may not be addressed to you): {exc}{RESET}")
+            print(f"  {RED}✗ Decryption failed (message may not be addressed to you): {_safe_display(exc)}{RESET}")
 
         # A 4th, explicit status line whenever --delete-after-read is set —
         # a network failure here must never be silent, or the user could be
@@ -761,9 +789,9 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
                 if delete_result.get("status") == "deleted":
                     print(f"  {GREEN}✓ Deleted from relay (propagating across mesh){RESET}")
                 else:
-                    print(f"  {YELLOW}~ Delete not yet confirmed (status: {delete_result.get('status', 'unknown')}){RESET}")
+                    print(f"  {YELLOW}~ Delete not yet confirmed (status: {_safe_display(delete_result.get('status', 'unknown'))}){RESET}")
             except ConnectionError as exc:
-                print(f"  {RED}✗ Delete-after-read failed: {exc}{RESET}")
+                print(f"  {RED}✗ Delete-after-read failed: {_safe_display(exc)}{RESET}")
 
         print(f"  {'─' * 50}")
 
@@ -798,7 +826,7 @@ def cmd_delete(private_key, relay_url: str, target_signature: str):
         result = _http_post(f"{relay_url}/delete", payload)
     except ConnectionError as exc:
         print(f"{RED}failed{RESET}")
-        print(f"\n  {RED}✗ {exc}{RESET}\n")
+        print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
 
     status = result.get("status")
@@ -811,7 +839,7 @@ def cmd_delete(private_key, relay_url: str, target_signature: str):
               f"owned message yet; it will be purged automatically if and when it arrives{RESET}\n")
     else:
         print(f"{RED}unexpected{RESET}")
-        print(f"\n  {RED}✗ Unexpected response: {result}{RESET}\n")
+        print(f"\n  {RED}✗ Unexpected response: {_safe_display(result)}{RESET}\n")
         sys.exit(1)
 
 
