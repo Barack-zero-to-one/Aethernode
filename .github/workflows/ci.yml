@@ -41,7 +41,7 @@ jobs:
       - name: Compile-check every module
         run: >-
           python -m py_compile
-          relay.py gossip.py client.py protocol.py ratelimit.py
+          relay.py gossip.py client.py protocol.py ratelimit.py banner.py
           simulate_partition.py stress_test_quota.py stress_test_quota_multiday.py
           smoke_test.py test_quota_lockout.py
 
