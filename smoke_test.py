@@ -1512,9 +1512,18 @@ def main() -> int:
             check(f"next chats start fast with the short line ({error})",
                   error is None and banner.MANIFESTO[0] not in out and banner.CHAT_LINE in out)
 
-            def wait_then(text):
+            def wait_then(text, stream_box=None, pattern=None, count=0):
+                """Return `text` once the header has redrawn `count` times after
+                `pattern` (bounded at 5 s for slow CI runners), else after 0.5 s."""
                 def step():
-                    time.sleep(0.4)
+                    deadline = time.monotonic() + (5.0 if pattern else 0.5)
+                    while time.monotonic() < deadline:
+                        if pattern:
+                            got = stream_box[0].getvalue()
+                            m = re.search(pattern, got)
+                            if m and got[m.end():].count("\x1b[1;1H") >= count:
+                                break
+                        time.sleep(0.05)
                     return text
                 return step
 
@@ -1561,7 +1570,10 @@ def main() -> int:
 
             def shrinking():
                 return os.terminal_size(next(sizes, (110, 36)))
-            out, error, stopped = chat_in(FakeTTY(), None, [wait_then("after resize"), "/q"], size_fn=shrinking)
+            resize_tty = FakeTTY()
+            out, error, stopped = chat_in(resize_tty, None,
+                                          [wait_then("after resize", [resize_tty], r"\x1b\[[0-9]+;36r", 3), "/q"],
+                                          size_fn=shrinking)
             new_region = re.search(r"\x1b\[([0-9]+);36r", out)
             after = [r for r in re.findall(r"\x1b7(?:(?!\x1b8).)*\x1b8", out[new_region.end():], re.S)
                      if "\x1b[1;1H" in r] if new_region else []
