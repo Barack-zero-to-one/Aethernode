@@ -42,7 +42,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from protocol import (PAD_BUCKETS, day_bucket, format_address, inbox_day_key,
+from protocol import (PAD_BUCKETS, day_bucket, decode_canonical_b64, format_address, inbox_day_key,
                       inbox_recipient_id, parse_address, write_private_file)
 
 # Every status line below uses ANSI color codes and a few Unicode symbols
@@ -71,6 +71,13 @@ DEFAULT_TTL_SECONDS = 7 * 24 * 3600
 # version relay that simply omitted the field for some other reason is
 # still correct.
 DEFAULT_MAX_TTL_SECONDS_FALLBACK = 30 * 24 * 3600
+
+# Everything a relay returns is untrusted. Bound the work a relay can make
+# this client do: the lookback window it can request (one HMAC and one id
+# per day) and the size of any response body read into memory.
+_MAX_CLIENT_LOOKBACK_SECONDS = 365 * 24 * 3600
+_MAX_RESPONSE_BYTES = 256 * 1024 * 1024
+_MAX_ERROR_DETAIL_BYTES = 4096
 
 # ─── Untrusted Text Display ───────────────────────────────────────────────────
 # Decrypted text and 'timestamp' come from any sender; error details and
@@ -373,7 +380,7 @@ def verify_payload_signature(payload: dict) -> bool:
     Returns True if the payload is authentic and unmodified, False otherwise.
     """
     try:
-        sig_bytes  = base64.b64decode(payload["signature"])
+        sig_bytes  = decode_canonical_b64(payload["signature"])
         public_key = b64_to_pubkey(payload["sender_pubkey"])
         canonical  = {k: v for k, v in payload.items() if k != "signature"}
         canonical_bytes = json.dumps(
@@ -533,6 +540,27 @@ def _get_opener():
 
 # ─── Network Helpers ──────────────────────────────────────────────────────────
 
+def _read_json_object(resp) -> dict:
+    """Read a bounded relay response and require a JSON object."""
+    data = resp.read(_MAX_RESPONSE_BYTES + 1)
+    if len(data) > _MAX_RESPONSE_BYTES:
+        raise ConnectionError(f"Relay response exceeds {_MAX_RESPONSE_BYTES} bytes")
+    try:
+        value = json.loads(data)
+    except ValueError as exc:
+        raise ConnectionError("Relay returned invalid JSON") from exc
+    if not isinstance(value, dict):
+        raise ConnectionError("Relay returned a JSON value that is not an object")
+    return value
+
+
+def _validated_max_ttl(value) -> int:
+    """A positive integer number of seconds, clamped to the client's own bound."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"Relay reported an invalid max_ttl_seconds: {value!r}")
+    return min(value, _MAX_CLIENT_LOOKBACK_SECONDS)
+
+
 def _http_post(url: str, body: dict) -> dict:
     """POST JSON to relay over Tor. Raises ConnectionError with a human-readable message."""
     try:
@@ -551,9 +579,9 @@ def _http_post(url: str, body: dict) -> dict:
     )
     try:
         with _get_opener().open(req, timeout=_HTTP_TIMEOUT) as resp:
-            return json.loads(resp.read())
+            return _read_json_object(resp)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")
+        detail = exc.read(_MAX_ERROR_DETAIL_BYTES).decode(errors="replace")
         raise ConnectionError(f"HTTP {exc.code}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise ConnectionError(
@@ -576,9 +604,9 @@ def _http_get(url: str) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "AetherNode/1.0"})
     try:
         with _get_opener().open(req, timeout=_HTTP_TIMEOUT) as resp:
-            return json.loads(resp.read())
+            return _read_json_object(resp)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")
+        detail = exc.read(_MAX_ERROR_DETAIL_BYTES).decode(errors="replace")
         raise ConnectionError(f"HTTP {exc.code}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise ConnectionError(
@@ -777,14 +805,18 @@ def _relay_accepts_tomorrow(health: dict, max_ttl_seconds: int) -> bool:
 
 def _fetch_inbox(private_key, relay_url: str):
     """(messages, {recipient_id: day_key}) for this identity on the relay.
-    Raises ConnectionError if the relay cannot be reached."""
+    Raises ConnectionError if the relay cannot be reached, ValueError if it
+    reports an invalid max_ttl_seconds or a 'messages' field that is not a list."""
     my_pubkey_der = base64.b64decode(pubkey_to_b64(private_key.public_key()))
     health = _http_get(f"{relay_url}/health")
-    max_ttl_seconds = health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK)
+    max_ttl_seconds = _validated_max_ttl(health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK))
     candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds,
                                   include_tomorrow=_relay_accepts_tomorrow(health, max_ttl_seconds))
     result = _http_post(f"{relay_url}/fetch", {"ids": list(candidates)})
-    return result.get("messages", []), candidates
+    messages = result.get("messages", [])
+    if not isinstance(messages, list):
+        raise ValueError("Relay returned a malformed 'messages' field")
+    return messages, candidates
 
 
 def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
@@ -801,7 +833,7 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
     spinner = banner.Spinner(sys.stdout, "Scanning your inbox").start() if anim else None
     try:
         messages, candidates = _fetch_inbox(private_key, relay_url)
-    except ConnectionError as exc:
+    except (ConnectionError, ValueError) as exc:
         if spinner:
             spinner.finish(False)
         print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
@@ -819,6 +851,11 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
     print(f"\n  {DIM}{len(messages)} message(s) found.{RESET}\n")
 
     for idx, msg in enumerate(messages, 1):
+        if not isinstance(msg, dict) or not isinstance(msg.get("sender_pubkey"), str):
+            print(f"  {BOLD}Message {idx}{RESET}")
+            print(f"  {RED}✗ Malformed message skipped{RESET}")
+            print(f"  {'─' * 50}")
+            continue
         ts           = msg.get("timestamp", "unknown time")
         sender_pubkey = msg.get("sender_pubkey", "")
         contact = names.get(sender_pubkey)
@@ -1223,7 +1260,7 @@ class _ChatSession:
     def refresh(self) -> None:
         try:
             messages, _ = _fetch_inbox(self.private_key, self.relay_url)
-        except ConnectionError as exc:
+        except (ConnectionError, ValueError) as exc:
             self.say(f"  {RED}✗ {_safe_display(exc)}{RESET}")
             return
         names = _contact_names_by_pubkey()
@@ -1384,11 +1421,11 @@ def cmd_delete(private_key, relay_url: str, target_signature: str):
     my_pubkey_der = base64.b64decode(pubkey_to_b64(private_key.public_key()))
     try:
         health = _http_get(f"{relay_url}/health")
-        max_ttl_seconds = health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK)
+        max_ttl_seconds = _validated_max_ttl(health.get("max_ttl_seconds", DEFAULT_MAX_TTL_SECONDS_FALLBACK))
         candidates = _candidate_inbox(my_pubkey_der, derive_inbox_secret(private_key), max_ttl_seconds,
                                       include_tomorrow=_relay_accepts_tomorrow(health, max_ttl_seconds))
         inbox = _http_post(f"{relay_url}/fetch", {"ids": list(candidates)}).get("messages", [])
-    except ConnectionError as exc:
+    except (ConnectionError, ValueError) as exc:
         print(f"\n  {RED}✗ {_safe_display(exc)}{RESET}\n")
         sys.exit(1)
     day_key = next((candidates.get(m.get("recipient_id")) for m in inbox
