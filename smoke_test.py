@@ -2247,17 +2247,17 @@ def main() -> int:
             check("your own lines carry your name", "Jean > bonjour Marie" in out)
             check("a chat without the animated header still prints how to use it",
                   "Type a message and press Enter. Empty line: refresh." in out)
-            check("another contact claiming the same name is still announced by its saved name",
-                  "1 new message from carol" in out and "je suis Marie" not in out)
+            check("another contact claiming the same name is still announced with its saved name beside it",
+                  "1 new message from Marie (carol)" in out and "je suis Marie" not in out)
             mine = [m for m in store if m.get("sender_pubkey") == client.pubkey_to_b64(alice_priv.public_key())]
             opened = sorted(client.unwrap_text(client.decrypt_message(m, bob_priv)) for m in mine)
             check("your name reaches the contact inside the encrypted message "
                   "(the name announcement on opening, then the written message)",
                   opened == [("", "Jean"), ("bonjour Marie", "Jean")])
             check("the relay never sees your name", "Jean" not in json.dumps(mine))
-            check("the contact's chosen name is remembered for that key only",
+            check("each saved contact's chosen name is kept for its own key, a stranger's never",
                   client.load_peer_name(client.pubkey_to_b64(bob_priv.public_key())) == "Marie"
-                  and client.load_peer_name(client.pubkey_to_b64(carol_priv.public_key())) is None
+                  and client.load_peer_name(client.pubkey_to_b64(carol_priv.public_key())) == "Marie"
                   and client.load_peer_name(client.pubkey_to_b64(stranger.public_key())) is None)
 
             chat = functools.partial(client.cmd_chat, input_fn=lines("/q"), poll_seconds=3600)
@@ -2572,9 +2572,10 @@ def main() -> int:
     alice_priv, bob_priv, carol_priv = sender_priv, recipient_priv, attacker_priv
     keys = {"alice": alice_priv, "bob": bob_priv, "carol": carol_priv}
     bob_pub_b64 = client.pubkey_to_b64(bob_priv.public_key())
-    store, relay_down = [], [False]
+    store, relay_down, attempts = [], [False], []
 
     def name_post(url, body):
+        attempts.append(url)
         if relay_down[0]:
             raise ConnectionError("relay unreachable")
         if url.endswith("/publish"):
@@ -2652,12 +2653,17 @@ def main() -> int:
 
         set_name("bob", "Zed")
         relay_down[0] = True
+        tried = len(attempts)
+        started = time.monotonic()
         out, error = open_chat("bob", "alice")
         relay_down[0] = False
         as_user("bob")
         announced = json.loads((homes["bob"] / "config.json").read_text(encoding="utf-8")).get("announced_names", {})
-        check(f"a relay down during the announcement does not stop the chat ({error})",
+        announced = {k: (v.get("name") if isinstance(v, dict) else v) for k, v in announced.items()}
+        check(f"a relay down does not stop the chat ({error})",
               error is None and len(from_bob()) == 2 and "Zed" not in announced.values())
+        check("when the first refresh fails, no announcement is even tried (no second wait)",
+              [u for u in attempts[tried:] if u.endswith("/publish")] == [])
         open_chat("bob", "alice")
         check("the announcement goes out at the next opening", len(from_bob()) == 3)
 
@@ -2672,6 +2678,33 @@ def main() -> int:
         as_user("alice")
         check("an announcement with an invalid name is ignored",
               client.load_peer_name(bob_pub_b64) == "Zed")
+
+        # ── other contacts' messages, seen from another chat ──
+        as_user("alice")
+        run_cli(client.cmd_add, alice_priv, "carol", client.my_address(carol_priv), False)
+        out, error = open_chat("alice", "carol")
+        check(f"another contact's name announcement is not shown as a new message ({error})",
+              error is None and "new message" not in out)
+        store.append(build_signed_payload(bob_priv, client.my_address(alice_priv), client.wrap_text("lis-moi", "Zed")))
+        out, error = open_chat("alice", "carol")
+        check("an unread message from another contact shows the name they chose, then the saved name",
+              "1 new message from Zed (bob)" in out and "python client.py chat bob" in out)
+        open_chat("alice", "bob")
+        out, error = open_chat("alice", "carol")
+        check("once read in its own chat, it is never announced again elsewhere", "new message" not in out)
+
+        # ── an announcement that may have expired on the relay is sent again ──
+        as_user("bob")
+        path = homes["bob"] / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["announced_names"] = {k: {"name": "Zed", "at": "2000-01-01T00:00:00+00:00"}
+                                     for k in config.get("announced_names", {})}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        before = len(from_bob())
+        open_chat("bob", "alice")
+        check("an announcement older than a message's lifetime is sent again", len(from_bob()) == before + 1)
+        open_chat("bob", "alice")
+        check("...and only once", len(from_bob()) == before + 1)
     finally:
         client._KEY_DIR = original_key_dir
         for home in homes.values():
