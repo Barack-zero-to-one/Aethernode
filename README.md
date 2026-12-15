@@ -6,6 +6,20 @@
 
 ---
 
+## Start here (Windows, nothing to install)
+
+1. **Get `AetherNode.zip`** from someone you trust, for example over WhatsApp. Unzip it. Before opening it, compare its fingerprint with them over the phone: they read the SHA-256 the build printed, you check yours with `certutil -hashfile AetherNode.exe SHA256` in a command prompt. If the two do not match, do not open it.
+2. **Double-click `AetherNode.exe`.** The first time, Windows may say "Windows protected your PC": choose "More info", then "Run anyway". The app connects to Tor by itself, which takes a few seconds to a minute.
+3. **Type your name.** The people you write to will see it.
+4. **Send your code.** The app shows your code and copies it: paste it in WhatsApp to your friend. Your friend does the same.
+5. **Paste your friend's code** and type their first name. The chat opens. Call each other once and compare the fingerprint the app shows: if it is the same on both sides, nobody swapped the codes.
+
+Next time, a double-click opens the chat directly. Type a message and press Enter; `/history` shows earlier messages; `/q` quits.
+
+What it needs and what it does not do yet: someone you trust must run a relay (see [Deployment](#deployment-tor-hidden-service)), and the file must have been built with that relay's address. It runs on Windows only for now. If Tor is blocked where you are, it cannot connect yet. Everything below this section is for people who build, run or review AetherNode.
+
+---
+
 ## The Problem
 
 Centralized messaging infrastructure concentrates an extraordinary amount of trust in a small number of operators. A centralized server can suspend an account without appeal, read the content of private conversations, hand user data to a government on request, or erase an entire conversation history overnight. Users of such systems do not own their communications; the operator does. AetherNode is designed to remove that operator from the trust model entirely.
@@ -99,6 +113,17 @@ AETHER_HOME=~/.aether_bob python client.py fetch http://<56charbase32>.onion
 
 On Windows, replace `AETHER_HOME=~/.aether_bob` with `set AETHER_HOME=%USERPROFILE%\.aether_bob` before the command.
 
+### Windows in one file (nothing to install)
+
+For people who should not have to install Python or Tor, `packaging/build_windows.py` builds a single `AetherNode.exe` of about 20 MB, small enough to send over WhatsApp as `AetherNode.zip`. It ships the official Tor Expert Bundle, pinned to one version and refused unless its SHA-256 matches the value published by the Tor Project, and it carries the relay given at build time:
+
+```bash
+pip install -r requirements.txt -r requirements-build.txt
+python packaging/build_windows.py --relay http://<56charbase32>.onion
+```
+
+A double-click starts a hidden, client-only Tor on a random local port (never 9050, so an existing Tor is not disturbed), with its data in `%LOCALAPPDATA%\AetherNode\tor`, and stops it when the window closes. The first run asks for a name, shows the user's code with its fingerprint and copies the code for WhatsApp, then asks for the friend's code and first name and opens the chat; later runs open the chat directly. The launcher's own texts are in French. The exe is not code-signed yet, so Windows shows "Windows protected your PC" the first time: choose "More info", then "Run anyway". The build prints the exe's SHA-256; compare it over the phone before running a copy you received, since a tampered copy passed around in a crisis is the real risk. `AetherNode.exe --self-test` checks that the embedded Tor starts, with the network off.
+
 ---
 
 ## Command Reference
@@ -114,7 +139,7 @@ On Windows, replace `AETHER_HOME=~/.aether_bob` with `set AETHER_HOME=%USERPROFI
 | `python client.py relay <relay.onion>` | Save the default relay used by `chat` |
 | `python client.py add <name> <address> [--replace]` | Save a contact's address under a name (stored owner-only, with your key) |
 | `python client.py contacts` | List saved contacts with a short fingerprint to compare in person |
-| `python client.py chat <name> [--relay <relay.onion>]` | Write to a saved contact and see verified replies as they arrive; empty line refreshes, `/q` quits. Nothing of the conversation is stored on disk |
+| `python client.py chat <name> [--relay <relay.onion>]` | Write to a saved contact and see verified replies as they arrive; empty line refreshes, `/history` shows the earlier messages, `/q` quits. On opening, only messages you have not seen yet are shown; earlier ones stay behind `/history`. To know which, `seen.json` (owner-only, next to your key) keeps a short hash of each message's signature with its expiry, never its text, signature or sender, and nothing is ever deleted from the relay for this |
 | `AETHER_NO_ANIMATION=1` / `NO_COLOR=1` | On a terminal every command animates (spinners for `send` and `fetch`, message cards, chat bubbles, a decoded address in `register`, a table in `contacts`); these turn that off, as does any output that is not a terminal. They also show the `register`/`chat` banner without animation (`NO_COLOR` also drops colors); in `chat` the animated header pins the spinning coin above the messages |
 | First `register` or `chat` in a terminal | Asks your name once and keeps it in `config.json` next to your key. It travels inside each encrypted message, so the people you write to see it (the relay never does); when it is new or changed, opening a chat with a contact also sends it on its own, once (again only after a message's lifetime, in case it expired unread), as an encrypted message with no text, so they see it before you write; messages from your other contacts are announced in a chat under the name they chose with your saved name beside it, and never once read; a contact's chosen name is always shown beside the name you saved for them, and a stranger's is marked unverified |
 | `--socks-host` / `--socks-port` (on `send`/`fetch`/`delete`) | Tor SOCKS5 proxy to use (default `127.0.0.1:9050`, or `$AETHER_SOCKS_HOST`/`$AETHER_SOCKS_PORT`) |
@@ -347,7 +372,7 @@ AetherNode depends on two third-party packages, both listed in `requirements.txt
 
 ## Continuous Integration
 
-Every push and pull request against `main` runs two jobs, defined in `.github/workflows/ci.yml`. The first, smoke, runs `smoke_test.py` across a matrix of Linux, macOS, and Windows on Python 3.11 through 3.13; this is pure logic and real on-disk SQLite with no sockets involved, so it genuinely runs everywhere and finishes in seconds, and it is what actually caught this project's Windows-importability requirements being honest rather than aspirational. The second, integration, runs only on Linux, because it is the first environment in this project's history able to actually execute the AF_UNIX-dependent scripts that Windows sandboxes throughout this project's development could only ever compile-check: `simulate_partition.py`, `stress_test_quota.py`, and `stress_test_quota_multiday.py`, all launching real `relay.py` subprocesses over real Unix domain sockets. These run at a reduced scale by default so a normal push gets feedback in a few minutes rather than the better part of an hour; the same workflow accepts a manual `workflow_dispatch` run with `full_scale` set to exercise the full 50-relay, 10,000-message, 250-message-per-day-bucket versions these scripts were originally designed around. Both the reduced and full scale exercise the identical code paths and assertions — only the volume changes, controlled by environment variables (`AETHERNODE_SIM_NUM_RELAYS`, `AETHERNODE_STRESS_NUM_MESSAGES`, `AETHERNODE_AMPLIFICATION_MESSAGES_PER_DAY`) each script reads with its documented full-scale default preserved as the fallback for anyone running them directly and manually.
+Every push and pull request against `main` runs three jobs, defined in `.github/workflows/ci.yml`. The first, smoke, runs `smoke_test.py` across a matrix of Linux, macOS, and Windows on Python 3.11 through 3.13; this is pure logic and real on-disk SQLite with no sockets involved, so it genuinely runs everywhere and finishes in seconds, and it is what actually caught this project's Windows-importability requirements being honest rather than aspirational. The second, integration, runs only on Linux, because it is the first environment in this project's history able to actually execute the AF_UNIX-dependent scripts that Windows sandboxes throughout this project's development could only ever compile-check: `simulate_partition.py`, `stress_test_quota.py`, and `stress_test_quota_multiday.py`, all launching real `relay.py` subprocesses over real Unix domain sockets. These run at a reduced scale by default so a normal push gets feedback in a few minutes rather than the better part of an hour; the same workflow accepts a manual `workflow_dispatch` run with `full_scale` set to exercise the full 50-relay, 10,000-message, 250-message-per-day-bucket versions these scripts were originally designed around. Both the reduced and full scale exercise the identical code paths and assertions — only the volume changes, controlled by environment variables (`AETHERNODE_SIM_NUM_RELAYS`, `AETHERNODE_STRESS_NUM_MESSAGES`, `AETHERNODE_AMPLIFICATION_MESSAGES_PER_DAY`) each script reads with its documented full-scale default preserved as the fallback for anyone running them directly and manually. The third, windows-exe, builds the one-file `AetherNode.exe` on Windows with an example relay, runs its `--self-test` (the embedded Tor starts, with the network off), and keeps `AetherNode.zip` as a downloadable artifact of the run.
 
 ---
 
