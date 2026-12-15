@@ -893,7 +893,9 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
             else:
                 sender_label = f"unknown ({str(sender_pubkey)[:24]}...)"
             print(f"  {bar}{DIM}From : {_safe_display(sender_label)}{RESET}")
-            if anim:
+            if is_name_announcement(text, claimed):
+                print(f"  {bar}{CYAN}~ Name: {_safe_display(claimed)}{RESET}")
+            elif anim:
                 banner.typewrite(sys.stdout, f"  {bar}{BOLD}Content :{RESET} ", _safe_display(text, multiline=True))
             else:
                 print(f"  {bar}{BOLD}Content :{RESET} {_safe_display(text, multiline=True)}")
@@ -1230,6 +1232,45 @@ def _remember_peer_name(pubkey_b64: str, name: str) -> None:
         pass
 
 
+def is_name_announcement(text: str, claimed) -> bool:
+    """An envelope with a valid name and no text: sent on its own when the
+    sender's name is new or changed, so contacts learn it without waiting
+    for a written message. Never shown as a message."""
+    return bool(claimed) and text == ""
+
+
+def _announcement_due(pubkey_b64: str, name: str) -> bool:
+    """True unless this name was announced to this contact recently enough
+    that the announcement may still be on the relay (it expires with the
+    message, so an older one is sent again)."""
+    try:
+        names = _read_json_file(_config_file()).get("announced_names")
+    except ValueError:
+        return True
+    entry = names.get(_peer_key(pubkey_b64)) if isinstance(names, dict) else None
+    if not isinstance(entry, dict) or entry.get("name") != name:
+        return True
+    try:
+        at = datetime.fromisoformat(str(entry.get("at")))
+        if at.tzinfo is None:
+            raise ValueError
+    except ValueError:
+        return True
+    return (datetime.now(timezone.utc) - at).total_seconds() >= DEFAULT_TTL_SECONDS
+
+
+def _remember_announced_name(pubkey_b64: str, name: str) -> None:
+    try:
+        config = _read_json_file(_config_file())
+        names = config.get("announced_names") if isinstance(config.get("announced_names"), dict) else {}
+        names[_peer_key(pubkey_b64)] = {"name": name,
+                                        "at": datetime.now(timezone.utc).replace(microsecond=0).isoformat()}
+        config["announced_names"] = names
+        _write_json_file(_config_file(), config)
+    except (ValueError, OSError):
+        pass
+
+
 def _intro_seen() -> bool:
     try:
         return bool(_read_json_file(_config_file()).get("intro_seen"))
@@ -1314,12 +1355,13 @@ class _ChatSession:
         pad = " " * max(2, cols - 1 - len(line) - 4)
         self.say(f"{pad}{GREEN}{line}{RESET} {DIM}✓{RESET} {GREEN}▐{RESET}")
 
-    def refresh(self) -> None:
+    def refresh(self) -> bool:
+        """Show new messages; False if the relay could not be read."""
         try:
             messages, _ = _fetch_inbox(self.private_key, self.relay_url)
         except (ConnectionError, ValueError) as exc:
             self.say(f"  {RED}✗ {_safe_display(exc)}{RESET}")
-            return
+            return False
         names = _contact_names_by_pubkey()
         others = {}
         with self.lock:
@@ -1338,8 +1380,23 @@ class _ChatSession:
                     continue
                 sender = msg.get("sender_pubkey")
                 if sender != self.contact_pubkey_b64:
+                    # Another sender: announced here, read in its own chat.
+                    # Name announcements and messages already read are not news.
+                    if _seen_key(msg["signature"]) in self.shown_before:
+                        continue
                     who = names.get(sender, "")
-                    others[who] = others.get(who, 0) + 1
+                    try:
+                        other_text, other_claimed = unwrap_text(decrypt_message(msg, self.private_key))
+                    except Exception:
+                        other_text, other_claimed = None, None
+                    if who and other_claimed:
+                        _remember_peer_name(sender, other_claimed)
+                    if is_name_announcement(other_text, other_claimed):
+                        continue
+                    chosen = load_peer_name(sender) if who else None
+                    label = f"{chosen} ({who})" if chosen and chosen != who else who
+                    entry = others.setdefault(who, [label, 0])
+                    entry[1] += 1
                     continue
                 text, claimed = unwrap_text(decrypt_message(msg, self.private_key))
             except Exception:
@@ -1350,6 +1407,10 @@ class _ChatSession:
                 if self.on_peer_name:
                     self.on_peer_name(claimed)
             key = _seen_key(msg["signature"])
+            if is_name_announcement(text, claimed):
+                if key not in self.shown_before:
+                    newly_seen[key] = str(msg.get("expires_at") or "")
+                continue
             if key in self.shown_before:
                 self.earlier.append((text, msg.get("timestamp")))
                 continue
@@ -1363,11 +1424,26 @@ class _ChatSession:
             count = len(self.earlier)
             self.say(f"  {DIM}~ {count} earlier message{'s' if count > 1 else ''}. "
                      f"Type /history to show them.{RESET}")
-        for who, count in sorted(others.items()):
-            label = who if who else "an unknown sender"
+        for who, (label, count) in sorted(others.items()):
+            label = _safe_display(label) if who else "an unknown sender"
             hint = f"python client.py chat {who}" if who else "python client.py fetch"
             self.say(f"  {YELLOW}~ {count} new message{'s' if count > 1 else ''} from {label}{RESET}"
                      f"  {DIM}({hint}){RESET}")
+        return True
+
+    def announce_name(self) -> None:
+        """Tell the contact my name once per change, inside an encrypted
+        message with no text. A relay that cannot be reached is retried at
+        the next opening; it never stops the chat."""
+        me = load_profile_name()
+        if not me or not _announcement_due(self.contact_pubkey_b64, me):
+            return
+        try:
+            payload = build_message_payload(self.private_key, self.address, "", sender_name=me)
+            _http_post(f"{self.relay_url}/publish", payload)
+        except (ConnectionError, ValueError):
+            return
+        _remember_announced_name(self.contact_pubkey_b64, me)
 
     def send(self, text: str) -> None:
         spinner = None
@@ -1432,7 +1508,8 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
         print(f"{BOLD}{CYAN}  AetherNode — Chat with {shown}{RESET}")
         print(f"  {DIM}Type a message and press Enter. Empty line: refresh. /history: earlier. /q: quit.{RESET}")
         print(f"  {'─' * 50}")
-    session.refresh()
+    if session.refresh():
+        session.announce_name()  # after the messages, and never a second wait when the relay is down
 
     stop = threading.Event()
 

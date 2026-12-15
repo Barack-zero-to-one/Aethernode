@@ -9,3 +9,5 @@ aether-relay-identity/
 peers.json
 blacklist.json
 peers/
+build/
+dist/
