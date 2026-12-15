@@ -124,6 +124,20 @@ python packaging/build_windows.py --relay http://<56charbase32>.onion
 
 A double-click starts a hidden, client-only Tor on a random local port (never 9050, so an existing Tor is not disturbed), with its data in `%LOCALAPPDATA%\AetherNode\tor`, and stops it when the window closes. The first run asks for a name, shows the user's code with its fingerprint and copies the code for WhatsApp, then asks for the friend's code and first name and opens the chat; later runs open the chat directly. The launcher's own texts are in French. The exe is not code-signed yet, so Windows shows "Windows protected your PC" the first time: choose "More info", then "Run anyway". The build prints the exe's SHA-256; compare it over the phone before running a copy you received, since a tampered copy passed around in a crisis is the real risk. `AetherNode.exe --self-test` checks that the embedded Tor starts, with the network off.
 
+### Offline bitcoin (signet test coins only, not money yet)
+
+`wallet.py` is the first step toward paying in bitcoin when the Internet is down, and it works on **signet only**, Bitcoin's test network whose coins have no value; nothing in it can be switched to the real network. It creates or restores a wallet from 12 words (BIP84 native segwit), gives receive addresses, and signs a payment offline from the last snapshot of your coins, as an `aetherpay1:` text (base32 with a checksum) that can travel by SMS, Bluetooth, USB or on paper. The recipient runs `check` on it: every signature is verified against the coins it spends, and the amount for them and the fee are shown. The coins a payment spends are kept aside so they are never promised twice.
+
+What it honestly is: during a total outage nobody can confirm a bitcoin payment, only the Bitcoin network can. A checked payment is a **signed promise, not money**, until someone with a connection hands it to the network and it is confirmed; until then the sender can still spend the same coins elsewhere, and `check` says so every time and never says "paid". The 12 words are stored in `wallet.json` next to your key (owner-only, not encrypted yet) and shown once at creation. Syncing your coins and broadcasting payments over Tor, SMS and QR transport, and the one-file app come in later steps.
+
+```bash
+python wallet.py create            # shows your 12 words once: write them on paper
+python wallet.py address           # a tb1… address to receive test coins
+python wallet.py utxos-import coins.json
+python wallet.py pay tb1q… 30000   # amount in sats; prints an aetherpay1:… text
+python wallet.py check aetherpay1:…
+```
+
 ---
 
 ## Command Reference
