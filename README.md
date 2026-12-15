@@ -99,6 +99,17 @@ AETHER_HOME=~/.aether_bob python client.py fetch http://<56charbase32>.onion
 
 On Windows, replace `AETHER_HOME=~/.aether_bob` with `set AETHER_HOME=%USERPROFILE%\.aether_bob` before the command.
 
+### Windows in one file (nothing to install)
+
+For people who should not have to install Python or Tor, `packaging/build_windows.py` builds a single `AetherNode.exe` of about 20 MB, small enough to send over WhatsApp as `AetherNode.zip`. It ships the official Tor Expert Bundle, pinned to one version and refused unless its SHA-256 matches the value published by the Tor Project, and it carries the relay given at build time:
+
+```bash
+pip install -r requirements.txt -r requirements-build.txt
+python packaging/build_windows.py --relay http://<56charbase32>.onion
+```
+
+A double-click starts a hidden, client-only Tor on a random local port (never 9050, so an existing Tor is not disturbed), with its data in `%LOCALAPPDATA%\AetherNode\tor`, and stops it when the window closes. The first run asks for a name, shows the user's code with its fingerprint and copies the code for WhatsApp, then asks for the friend's code and first name and opens the chat; later runs open the chat directly. The launcher's own texts are in French. The exe is not code-signed yet, so Windows shows "Windows protected your PC" the first time: choose "More info", then "Run anyway". The build prints the exe's SHA-256; compare it over the phone before running a copy you received, since a tampered copy passed around in a crisis is the real risk. `AetherNode.exe --self-test` checks that the embedded Tor starts, with the network off.
+
 ---
 
 ## Command Reference
@@ -347,7 +358,7 @@ AetherNode depends on two third-party packages, both listed in `requirements.txt
 
 ## Continuous Integration
 
-Every push and pull request against `main` runs two jobs, defined in `.github/workflows/ci.yml`. The first, smoke, runs `smoke_test.py` across a matrix of Linux, macOS, and Windows on Python 3.11 through 3.13; this is pure logic and real on-disk SQLite with no sockets involved, so it genuinely runs everywhere and finishes in seconds, and it is what actually caught this project's Windows-importability requirements being honest rather than aspirational. The second, integration, runs only on Linux, because it is the first environment in this project's history able to actually execute the AF_UNIX-dependent scripts that Windows sandboxes throughout this project's development could only ever compile-check: `simulate_partition.py`, `stress_test_quota.py`, and `stress_test_quota_multiday.py`, all launching real `relay.py` subprocesses over real Unix domain sockets. These run at a reduced scale by default so a normal push gets feedback in a few minutes rather than the better part of an hour; the same workflow accepts a manual `workflow_dispatch` run with `full_scale` set to exercise the full 50-relay, 10,000-message, 250-message-per-day-bucket versions these scripts were originally designed around. Both the reduced and full scale exercise the identical code paths and assertions — only the volume changes, controlled by environment variables (`AETHERNODE_SIM_NUM_RELAYS`, `AETHERNODE_STRESS_NUM_MESSAGES`, `AETHERNODE_AMPLIFICATION_MESSAGES_PER_DAY`) each script reads with its documented full-scale default preserved as the fallback for anyone running them directly and manually.
+Every push and pull request against `main` runs three jobs, defined in `.github/workflows/ci.yml`. The first, smoke, runs `smoke_test.py` across a matrix of Linux, macOS, and Windows on Python 3.11 through 3.13; this is pure logic and real on-disk SQLite with no sockets involved, so it genuinely runs everywhere and finishes in seconds, and it is what actually caught this project's Windows-importability requirements being honest rather than aspirational. The second, integration, runs only on Linux, because it is the first environment in this project's history able to actually execute the AF_UNIX-dependent scripts that Windows sandboxes throughout this project's development could only ever compile-check: `simulate_partition.py`, `stress_test_quota.py`, and `stress_test_quota_multiday.py`, all launching real `relay.py` subprocesses over real Unix domain sockets. These run at a reduced scale by default so a normal push gets feedback in a few minutes rather than the better part of an hour; the same workflow accepts a manual `workflow_dispatch` run with `full_scale` set to exercise the full 50-relay, 10,000-message, 250-message-per-day-bucket versions these scripts were originally designed around. Both the reduced and full scale exercise the identical code paths and assertions — only the volume changes, controlled by environment variables (`AETHERNODE_SIM_NUM_RELAYS`, `AETHERNODE_STRESS_NUM_MESSAGES`, `AETHERNODE_AMPLIFICATION_MESSAGES_PER_DAY`) each script reads with its documented full-scale default preserved as the fallback for anyone running them directly and manually. The third, windows-exe, builds the one-file `AetherNode.exe` on Windows with an example relay, runs its `--self-test` (the embedded Tor starts, with the network off), and keeps `AetherNode.zip` as a downloadable artifact of the run.
 
 ---
 
