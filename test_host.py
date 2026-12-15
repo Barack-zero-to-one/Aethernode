@@ -77,6 +77,14 @@ def closed_at_once(port, wait=3.0):
             return False
 
 
+def threads_back_to(target, timeout=3.0):
+    """Thread count once finished connection threads have ended (or after timeout)."""
+    deadline = time.monotonic() + timeout
+    while threading.active_count() > target and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return threading.active_count()
+
+
 def identity():
     from cryptography.hazmat.primitives.asymmetric import rsa
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -153,9 +161,8 @@ try:
     check("stop closes the database", error_of(hosted.db.execute, "SELECT 1") is not None)
     check("stop restores the relay module's TTL settings",
           (relay._MIN_TTL_SECONDS, relay._MAX_TTL_SECONDS, relay._MAX_FETCH_IDS) == original_ttl)
-    time.sleep(0.3)
-    check(f"no thread is left behind ({threading.active_count()} vs {base_threads})",
-          threading.active_count() == base_threads)
+    left = threads_back_to(base_threads)
+    check(f"no thread is left behind ({left} vs {base_threads})", left == base_threads)
     check("stop can be called twice", error_of(hosted.stop) is None)
 
     print("\n[4] Small quota and idle connections")
@@ -241,10 +248,12 @@ try:
 
     def run_host_until(stop_after, **kw):
         stop = threading.Event()
-        threading.Timer(stop_after, stop.set).start()
+        timer = threading.Timer(stop_after, stop.set)
+        timer.start()
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = launcher.run_host(make_tor=fake_tor, stop=stop, **kw)
+        timer.join()
         return code, out.getvalue()
 
     before = threading.active_count()
@@ -261,9 +270,8 @@ try:
     relay_port = int(seen[0][seen[0].index("--HiddenServicePort") + 1].rsplit(":", 1)[1])
     check("the relay is closed after the host stops",
           error_of(socket.create_connection, ("127.0.0.1", relay_port), timeout=1) is not None)
-    time.sleep(0.5)
-    check(f"no thread left after stopping ({threading.active_count()} vs {before})",
-          threading.active_count() <= before)
+    left = threads_back_to(before)
+    check(f"no thread left after stopping ({left} vs {before})", left <= before)
     check("the lock is released after stopping", error_of(lambda: host.single_instance(launcher.data_dir("relay") / "host.lock").close()) is None)
 
     other = "http://" + "c" * 56 + ".onion"
@@ -281,12 +289,14 @@ try:
         return launcher.TorProcess([sys.executable, "-u", str(dying)] + list(args[1:]), timeout=20, out=io.StringIO())
 
     stop = threading.Event()
-    threading.Timer(10, stop.set).start()
+    guard = threading.Timer(10, stop.set)  # only if run_host never notices Tor died
+    guard.start()
     out = io.StringIO()
     started = time.monotonic()
     with contextlib.redirect_stdout(out):
         code = launcher.run_host(make_tor=dying_tor, stop=stop)
-    stop.set()
+    guard.cancel()
+    guard.join()
     check(f"if Tor stops, the host says so and ends ({code})",
           code == 1 and "Tor s'est arrêté : le relais n'est plus joignable." in out.getvalue()
           and time.monotonic() - started < 8)
@@ -367,9 +377,8 @@ try:
         sampling.set()
         sim.stop()
         tracemalloc.stop()
-    time.sleep(0.5)
-    check(f"after the simulation, threads are back to the start ({threading.active_count()} vs {base_threads})",
-          threading.active_count() == base_threads)
+    left = threads_back_to(base_threads)
+    check(f"after the simulation, threads are back to the start ({left} vs {base_threads})", left == base_threads)
 finally:
     client._KEY_DIR = original_key_dir
     client._get_opener = original_opener
