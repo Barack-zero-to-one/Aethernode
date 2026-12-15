@@ -99,6 +99,20 @@ AETHER_HOME=~/.aether_bob python client.py fetch http://<56charbase32>.onion
 
 On Windows, replace `AETHER_HOME=~/.aether_bob` with `set AETHER_HOME=%USERPROFILE%\.aether_bob` before the command.
 
+### Offline bitcoin (signet test coins only, not money yet)
+
+`wallet.py` is the first step toward paying in bitcoin when the Internet is down, and it works on **signet only**, Bitcoin's test network whose coins have no value; nothing in it can be switched to the real network. It creates or restores a wallet from 12 words (BIP84 native segwit), gives receive addresses, and signs a payment offline from the last snapshot of your coins, as an `aetherpay1:` text (base32 with a checksum) that can travel by SMS, Bluetooth, USB or on paper. The recipient runs `check` on it: every signature is verified against the coins it spends, and the amount for them and the fee are shown. The coins a payment spends are kept aside so they are never promised twice.
+
+What it honestly is: during a total outage nobody can confirm a bitcoin payment, only the Bitcoin network can. A checked payment is a **signed promise, not money**, until someone with a connection hands it to the network and it is confirmed; until then the sender can still spend the same coins elsewhere, and `check` says so every time and never says "paid". The 12 words are stored in `wallet.json` next to your key (owner-only, not encrypted yet) and shown once at creation. Syncing your coins and broadcasting payments over Tor, SMS and QR transport, and the one-file app come in later steps.
+
+```bash
+python wallet.py create            # shows your 12 words once: write them on paper
+python wallet.py address           # a tb1… address to receive test coins
+python wallet.py utxos-import coins.json
+python wallet.py pay tb1q… 30000   # amount in sats; prints an aetherpay1:… text
+python wallet.py check aetherpay1:…
+```
+
 ---
 
 ## Command Reference
