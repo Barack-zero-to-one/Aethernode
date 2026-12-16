@@ -6,7 +6,7 @@ returns them on request. It cannot decrypt messages and cannot forge signatures 
 any tampered payload is rejected by the client's verification step.
 
 The relay has no public network presence: it binds a Unix domain socket only.
-Tor (configured manually via torrc — see docs/TECHNICAL.md § Deployment) forwards a v3
+Tor (configured manually via torrc — see README § Deployment) forwards a v3
 onion service's HiddenServicePort directly to that socket file.
 
 Architecture:
@@ -787,7 +787,7 @@ def main():
                              "EnvironmentFile=, a process manager's env config) so unattended "
                              "restarts keep working — an interactive prompt would otherwise hang "
                              "a non-interactive service start. Omitted by default, which keeps "
-                             "the original unencrypted key file — see docs/TECHNICAL.md § Key Storage.")
+                             "the original unencrypted key file — see README § Key Storage.")
     parser.add_argument("--max-concurrent-connections", type=int, default=200,
                         help="Cap on concurrent in-flight connections to the client-facing "
                              "listener before they're rejected outright, closing an "
@@ -886,7 +886,7 @@ def main():
     if direct_transport_unlocked and os.environ.get(gossip.DIRECT_TRANSPORT_ENV_VAR) != "1":
         print(f"  ERROR: --gossip-transport direct requires ${gossip.DIRECT_TRANSPORT_ENV_VAR}=1 "
               f"to be set explicitly. This bypasses Tor entirely for gossip and must NEVER be "
-              f"used outside same-host testing — see docs/TECHNICAL.md § Federation.", file=sys.stderr)
+              f"used outside same-host testing — see README § Federation.", file=sys.stderr)
         sys.exit(1)
 
     db = None

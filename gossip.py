@@ -176,7 +176,7 @@ def generate_relay_identity(identity_dir: Path, key_passphrase_env: str | None =
 
     if passphrase is None:
         print(f"  WARNING: relay identity key stored unencrypted on disk. Use "
-              f"--relay-key-passphrase-env to protect it — see docs/TECHNICAL.md § Key Storage.",
+              f"--relay-key-passphrase-env to protect it — see README § Key Storage.",
               file=sys.stderr)
     print(f"  New relay identity generated. Key stored in {identity_dir}")
     return passphrase
@@ -1139,7 +1139,7 @@ def _refuse_if_direct_locked(peer: PeerConfig, direct_transport_unlocked: bool) 
         print(
             f"  [gossip] refusing to contact peer '{peer.label}': configured for 'direct' "
             f"transport but this relay was not started with --gossip-transport direct "
-            f"(+ ${DIRECT_TRANSPORT_ENV_VAR}=1) — see docs/TECHNICAL.md § Federation.",
+            f"(+ ${DIRECT_TRANSPORT_ENV_VAR}=1) — see README § Federation.",
             file=sys.stderr,
         )
         return True
