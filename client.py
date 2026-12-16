@@ -201,7 +201,7 @@ def _generate_keypair(key_passphrase_env: str | None = None):
     if passphrase is None:
         print(f"  {YELLOW}! Private key stored unencrypted on disk. Anyone with filesystem "
               f"access to it has your full identity. Use --key-passphrase-env to protect it "
-              f"with a passphrase — see README § Key Storage.{RESET}")
+              f"with a passphrase — see docs/TECHNICAL.md § Key Storage.{RESET}")
     print(f"  {GREEN}New identity generated.{RESET}  Key stored in {_KEY_DIR}")
     return private_key
 
@@ -1565,7 +1565,7 @@ def cmd_delete(private_key, relay_url: str, target_signature: str):
     print(f"\n{BOLD}{CYAN}  AetherNode — Delete Request{RESET}")
     print(f"  {'─' * 50}")
     print(f"  {YELLOW}! This reveals your permanent public key to the relay and its "
-          f"trusted peers, tied to this message — see README § Data Retention.{RESET}")
+          f"trusted peers, tied to this message — see docs/TECHNICAL.md § Data Retention.{RESET}")
 
     # The relay needs the day the message was addressed with; find it by
     # reading our own inbox (the same request a normal fetch sends).
@@ -1636,7 +1636,7 @@ examples:
         help="Name of an environment variable holding a passphrase to encrypt/decrypt your "
              "identity key at rest (e.g. --key-passphrase-env AETHER_KEY_PASSPHRASE). If the "
              "named variable is unset, you'll be prompted interactively. Omitted by default, "
-             "which keeps the original unencrypted key file — see README § Key Storage.")
+             "which keeps the original unencrypted key file — see docs/TECHNICAL.md § Key Storage.")
 
     sub = parser.add_subparsers(dest="command", metavar="command")
 
