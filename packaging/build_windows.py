@@ -68,6 +68,14 @@ def extract_tor(data: bytes, dest: Path) -> None:
             out.write_bytes(tar.extractfile(member).read())
 
 
+def write_host_shortcut(dist: Path) -> Path:
+    """dist/AetherNode Hote.cmd: a double-click starts the exe in host mode.
+    For the person hosting the relay only; it is not put in the zip."""
+    path = Path(dist) / "AetherNode Hote.cmd"
+    path.write_bytes(b'@echo off\r\n"%~dp0AetherNode.exe" --host\r\n')
+    return path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build the one-file Windows AetherNode.exe")
     parser.add_argument("--relay", required=True, help="The relay's address: http://<56 characters>.onion")
@@ -102,6 +110,7 @@ def main() -> int:
         zf.write(exe, "AetherNode.exe")
     print(f"\nBuilt {exe} ({exe.stat().st_size // (1024 * 1024)} MB) for relay {relay}")
     print(f"Zip   {dist / 'AetherNode.zip'}")
+    print(f"Host  {write_host_shortcut(dist)}  (for you only, not in the zip)")
     print(f"SHA-256 of AetherNode.exe: {sha256(exe.read_bytes())}")
     return 0
 
