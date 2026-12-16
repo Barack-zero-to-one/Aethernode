@@ -41,7 +41,7 @@ jobs:
       - name: Compile-check every module
         run: >-
           python -m py_compile
-          relay.py gossip.py client.py protocol.py ratelimit.py banner.py launcher.py wallet.py test_wallet.py
+          relay.py gossip.py client.py protocol.py ratelimit.py banner.py launcher.py wallet.py test_wallet.py host.py test_host.py
           packaging/build_windows.py
           simulate_partition.py stress_test_quota.py stress_test_quota_multiday.py
           smoke_test.py test_quota_lockout.py
@@ -54,6 +54,9 @@ jobs:
 
       - name: Offline bitcoin wallet test (signet only, no network)
         run: python test_wallet.py
+
+      - name: Host mode test (relay on 127.0.0.1, fake Tor, load simulation)
+        run: python test_host.py
 
   windows-exe:
     name: One-file Windows build (AetherNode.exe, Tor inside)
@@ -69,6 +72,9 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt -r requirements-build.txt
+
+      - name: Host mode test on Windows (exclusive port, file lock)
+        run: python test_host.py
 
       - name: Build AetherNode.exe with an example relay
         run: python packaging/build_windows.py --relay http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion

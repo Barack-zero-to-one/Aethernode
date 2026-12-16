@@ -26,6 +26,8 @@ _BOOTSTRAP_RE = re.compile(r"Bootstrapped (\d+)%")
 _STARTED_RE = re.compile(r"Bootstrapped 0%")
 _TOR_UNREACHABLE = "Impossible de joindre le réseau Tor. Vérifie ta connexion Internet et relance."
 _TOR_STOPPED = "Tor s'est arrêté avant d'être prêt."
+_ONION_MISSING = "Tor n'a pas publié l'adresse du relais."
+_HOST_TOR_DIED = "Tor s'est arrêté : le relais n'est plus joignable."
 
 
 class TorError(Exception):
@@ -72,9 +74,11 @@ def free_port() -> int:
             return port
 
 
-def tor_args(executable, port: int, data_directory: Path) -> list:
+def tor_args(executable, port: int, data_directory: Path, hidden_service=None) -> list:
     """Command line for a client-only Tor on 127.0.0.1:port. Options go on the
-    command line, not in a torrc, so paths with spaces need no quoting."""
+    command line, not in a torrc, so paths with spaces need no quoting.
+    hidden_service=(folder, relay_port) also publishes 127.0.0.1:relay_port as
+    an onion service on port 80, its key kept in folder (host mode)."""
     args = [str(executable),
             "--ignore-missing-torrc", "-f", str(Path(data_directory) / "torrc"),
             "--SocksPort", f"127.0.0.1:{port}",
@@ -82,6 +86,10 @@ def tor_args(executable, port: int, data_directory: Path) -> list:
             "--ClientOnly", "1",
             "--Log", "notice stdout",
             "__OwningControllerProcess", str(os.getpid())]
+    if hidden_service is not None:
+        hs_dir, relay_port = hidden_service
+        args += ["--HiddenServiceDir", str(hs_dir),
+                 "--HiddenServicePort", f"80 127.0.0.1:{int(relay_port)}"]
     geoip = bundle_dir() / "data" / "geoip"
     if geoip.exists():
         args += ["--GeoIPFile", str(geoip), "--GeoIPv6File", str(geoip) + "6"]
@@ -165,6 +173,72 @@ class TorProcess:
     def __exit__(self, *exc):
         self.stop()
         return False
+
+
+def wait_for_onion(hs_dir, timeout: float = 60.0) -> str:
+    """The onion address Tor writes in hs_dir/hostname, as an http:// URL.
+    Raises TorError if no valid address appears in time."""
+    hostname = Path(hs_dir) / "hostname"
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return client.normalize_relay_url(hostname.read_text(encoding="ascii"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            pass
+        if time.monotonic() >= deadline:
+            raise TorError(_ONION_MISSING)
+        time.sleep(0.1)
+
+
+# ─── Host mode: this PC is the relay ─────────────────────────────────────────
+
+def run_host(make_tor=None, stop=None) -> int:
+    """Run the relay on this PC and publish it through Tor until stop is set,
+    Ctrl+C, or Tor ends. Returns 0 on a normal stop, 1 if Tor died."""
+    import host  # only the host window needs the relay code
+
+    make_tor = make_tor or (lambda args: TorProcess(args))
+    stop = stop or threading.Event()
+    relay_dir = data_dir("relay")
+    lock = host.single_instance(relay_dir / "host.lock")
+    hosted = tor = None
+    try:
+        hosted = host.start_relay(str(relay_dir / "relay.db"))
+        hs_dir = relay_dir / "hs"
+        tor = make_tor(tor_args(tor_executable(), free_port(), data_dir("tor-host"),
+                                hidden_service=(hs_dir, hosted.port)))
+        tor.start()
+        url = wait_for_onion(hs_dir)
+        print(f"\n  {client.GREEN}✓ Relais en ligne : {url}{client.RESET}")
+        print("\n  Pour fabriquer le fichier de ton ami, avec cette adresse :")
+        print(f"    python packaging/build_windows.py --relay {url}")
+        print(f"\n  {client.YELLOW}Garde cette fenêtre ouverte : si elle se ferme, "
+              f"plus personne ne peut envoyer ni recevoir.{client.RESET}", flush=True)
+        ensure_relay(url)
+        while not stop.wait(0.5):
+            if tor.process is None or tor.process.poll() is not None:
+                print(f"\n  {client.RED}✗ {_HOST_TOR_DIED}{client.RESET}")
+                return 1
+        return 0
+    finally:
+        if tor is not None:
+            tor.stop()
+        if hosted is not None:
+            hosted.stop()
+        lock.close()
+
+
+def _host_main() -> int:
+    print(f"\n  {client.BOLD}{client.CYAN}AetherNode : hôte du relais{client.RESET}\n")
+    try:
+        return run_host()
+    except KeyboardInterrupt:
+        print("\n  Relais arrêté.")
+        return 0
+    except Exception as exc:  # TorError, HostError, a port or disk problem
+        print(f"\n\n  {client.RED}✗ {client._safe_display(exc)}{client.RESET}")
+        _pause()
+        return 1
 
 
 # ─── First run and chat ──────────────────────────────────────────────────────
@@ -311,6 +385,8 @@ def main(argv=None) -> int:
     banner.enable_ansi(sys.stdout)
     if "--self-test" in argv:
         return self_test()
+    if "--host" in argv:
+        return _host_main()
     tor = None
     try:
         print(f"\n  {client.BOLD}{client.CYAN}AetherNode{client.RESET}\n")
