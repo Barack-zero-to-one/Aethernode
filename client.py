@@ -25,6 +25,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import sys
 import threading
@@ -875,7 +876,9 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
         # Decrypt using our private key
         decrypted = False
         try:
-            text, claimed = unwrap_text(decrypt_message(msg, private_key))
+            plaintext = decrypt_message(msg, private_key)
+            text, claimed = unwrap_text(plaintext)
+            file_part = unwrap_file(plaintext)
             decrypted = True
         except Exception as exc:
             print(f"  {bar}{DIM}From : {_safe_display(contact or f'unknown ({str(sender_pubkey)[:24]}...)')}{RESET}")
@@ -893,7 +896,10 @@ def cmd_fetch(private_key, relay_url: str, delete_after_read: bool = False):
             else:
                 sender_label = f"unknown ({str(sender_pubkey)[:24]}...)"
             print(f"  {bar}{DIM}From : {_safe_display(sender_label)}{RESET}")
-            if is_name_announcement(text, claimed):
+            if file_part is not None:
+                print(f"  {bar}{CYAN}📎 File {_safe_display(safe_filename(file_part['name']))}, part "
+                      f"{file_part['part'] + 1} of {file_part['parts']} (open the chat to save it){RESET}")
+            elif is_name_announcement(text, claimed):
                 print(f"  {bar}{CYAN}~ Name: {_safe_display(claimed)}{RESET}")
             elif anim:
                 banner.typewrite(sys.stdout, f"  {bar}{BOLD}Content :{RESET} ", _safe_display(text, multiline=True))
@@ -1202,6 +1208,156 @@ def unwrap_text(plaintext: str):
     return data["text"], _valid_name(data.get("from"))
 
 
+# ─── Files in the chat ───────────────────────────────────────────────────────
+# A file travels as ordinary encrypted, signed messages, each padded to the
+# same 64 KB size, so the relay sees neither that it is a file nor its name.
+# Each part keeps "text": "" in its envelope: an older client takes it for a
+# silent name announcement instead of showing raw JSON.
+
+MAX_FILE_BYTES = 1024 * 1024
+FILE_CHUNK_BYTES = 45_000  # base64 and the envelope still fit the 64 KB bucket
+_MAX_FILE_PARTS = -(-MAX_FILE_BYTES // FILE_CHUNK_BYTES)
+_MAX_PENDING_FILES = 3     # unfinished files kept per contact
+_FILE_RETRY_SECONDS = 6    # the relay refills one message per sender every 6 s
+_FILE_RETRIES = 5
+_FILE_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_BLOCKED_EXTENSIONS = {".exe", ".bat", ".cmd", ".com", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".msi",
+                       ".scr", ".lnk", ".hta", ".jar", ".dll", ".pif", ".reg", ".wsf", ".cpl"}
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                   *(f"LPT{i}" for i in range(1, 10))}
+
+
+def _human_size(size: int) -> str:
+    return f"{size} B" if size < 1024 else f"{-(-size // 1024)} KB"
+
+
+def _too_large(name: str, size: int) -> str:
+    return f"{name} is too large: {-(-size // 1024)} KB, the limit is {MAX_FILE_BYTES // 1024} KB."
+
+
+def safe_filename(raw) -> str:
+    """A name that is safe to create in the Downloads folder: no folder part,
+    no control or invisible characters, no Windows reserved name, at most 100
+    characters with the extension kept, and programs renamed so that a
+    double-click cannot run them."""
+    name = str(raw).replace("\\", "/").split("/")[-1]
+    name = "".join(c for c in name if c.isprintable() and c not in '<>:"|?*'
+                   and unicodedata.category(c) != "Cf")
+    name = name.strip().strip(". ").strip() or "file"
+    stem, ext = (name.rsplit(".", 1)[0], "." + name.rsplit(".", 1)[1]) if "." in name else (name, "")
+    if len(ext) > 16:
+        stem, ext = name, ""
+    if stem.split(".")[0].upper() in _RESERVED_NAMES:
+        name, stem = "_" + name, "_" + stem
+    if len(name) > 100:
+        name = stem[:100 - len(ext)] + ext
+    if ext.lower() in _BLOCKED_EXTENSIONS:
+        name += ".blocked"
+    return name
+
+
+def _downloads_dir() -> Path:
+    return Path(os.environ.get("AETHER_DOWNLOADS") or Path.home() / "Downloads" / "AetherNode")
+
+
+def _unique_path(folder: Path, name: str) -> Path:
+    path = folder / name
+    stem, dot, ext = name.rpartition(".") if "." in name else (name, "", "")
+    n = 2
+    while path.exists():
+        path = folder / (f"{stem} ({n}).{ext}" if dot else f"{name} ({n})")
+        n += 1
+    return path
+
+
+def build_file_payloads(private_key, recipient_address: str, data: bytes, filename: str,
+                        sender_name=None, ttl_seconds: int = DEFAULT_TTL_SECONDS, _file_id=None) -> list:
+    """The /publish bodies that carry `data` as a file named `filename`.
+    Raises ValueError for an empty or too large file or a bad address."""
+    name = str(filename)[:255]
+    if not data:
+        raise ValueError(f"{name} is empty.")
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError(_too_large(name, len(data)))
+    recipient_pub_der, recipient_secret = parse_address(recipient_address)
+    public_key = serialization.load_der_public_key(recipient_pub_der)
+    meta = {"id": _file_id or os.urandom(8).hex(), "name": name, "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(), "parts": -(-len(data) // FILE_CHUNK_BYTES)}
+    payloads = []
+    for part in range(meta["parts"]):
+        chunk = data[part * FILE_CHUNK_BYTES:(part + 1) * FILE_CHUNK_BYTES]
+        envelope = {"aether": _ENVELOPE, "text": "",
+                    "file": {**meta, "part": part, "data": base64.b64encode(chunk).decode()}}
+        if sender_name:
+            envelope["from"] = sender_name
+        enc = encrypt_message(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")), public_key)
+        payloads.append(_signed_payload(private_key, recipient_pub_der, recipient_secret, enc, ttl_seconds))
+    return payloads
+
+
+def unwrap_file(plaintext: str):
+    """The file part inside a decrypted message (its data as bytes), or None
+    if the message is not a well-formed file part."""
+    if not isinstance(plaintext, str) or not plaintext.startswith('{"aether":'):
+        return None
+    try:
+        data = json.loads(plaintext)
+        f = data["file"]
+        if data.get("aether") != _ENVELOPE or not isinstance(f, dict):
+            return None
+        size, parts, part = f["size"], f["parts"], f["part"]
+        if not (isinstance(f["id"], str) and _FILE_ID_RE.match(f["id"])
+                and isinstance(f["sha256"], str) and _SHA256_RE.match(f["sha256"])
+                and isinstance(f["name"], str) and 0 < len(f["name"]) <= 255
+                and all(type(v) is int for v in (size, parts, part))
+                and 0 < size <= MAX_FILE_BYTES and parts == -(-size // FILE_CHUNK_BYTES)
+                and 0 <= part < parts and isinstance(f["data"], str)):
+            return None
+        chunk = base64.b64decode(f["data"], validate=True)
+    except (ValueError, KeyError, TypeError):
+        return None
+    expected = FILE_CHUNK_BYTES if part < parts - 1 else size - FILE_CHUNK_BYTES * (parts - 1)
+    if len(chunk) != expected:
+        return None
+    return {"id": f["id"], "name": f["name"], "size": size, "sha256": f["sha256"],
+            "parts": parts, "part": part, "data": chunk}
+
+
+def _store_file_part(sender_pubkey_b64: str, f: dict):
+    """Keep one part; once all have arrived, check the whole file and save it.
+    Returns ("waiting" | "ignored" | "damaged" | "saved", saved path or None)."""
+    base = _KEY_DIR / "incoming" / _peer_key(sender_pubkey_b64)
+    folder = base / f["id"]
+    meta = {k: f[k] for k in ("name", "size", "sha256", "parts")}
+    try:
+        if not folder.is_dir():
+            waiting = [d for d in base.iterdir() if d.is_dir()] if base.is_dir() else []
+            if len(waiting) >= _MAX_PENDING_FILES:
+                return "ignored", None
+            folder.mkdir(parents=True)
+            (folder / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        elif json.loads((folder / "meta.json").read_text(encoding="utf-8")) != meta:
+            return "ignored", None
+        part_path = folder / f"{f['part']}.part"
+        if not part_path.exists():
+            part_path.write_bytes(f["data"])
+        if len(list(folder.glob("*.part"))) < f["parts"]:
+            return "waiting", None
+        data = b"".join((folder / f"{i}.part").read_bytes() for i in range(f["parts"]))
+    except (OSError, ValueError):
+        return "ignored", None
+    shutil.rmtree(folder, ignore_errors=True)
+    if len(data) != f["size"] or hashlib.sha256(data).hexdigest() != f["sha256"]:
+        return "damaged", None
+    target = _downloads_dir()
+    target.mkdir(parents=True, exist_ok=True)
+    path = _unique_path(target, safe_filename(f["name"]))
+    with open(path, "xb") as out:
+        out.write(data)
+    return "saved", path
+
+
 def _peer_key(pubkey_b64: str) -> str:
     try:
         der = base64.b64decode(pubkey_b64, validate=True)
@@ -1398,7 +1554,9 @@ class _ChatSession:
                     entry = others.setdefault(who, [label, 0])
                     entry[1] += 1
                     continue
-                text, claimed = unwrap_text(decrypt_message(msg, self.private_key))
+                plaintext = decrypt_message(msg, self.private_key)
+                text, claimed = unwrap_text(plaintext)
+                part = unwrap_file(plaintext)
             except Exception:
                 continue
             if claimed and claimed != self.peer:
@@ -1407,6 +1565,15 @@ class _ChatSession:
                 if self.on_peer_name:
                     self.on_peer_name(claimed)
             key = _seen_key(msg["signature"])
+            if part is not None:
+                if key in self.shown_before:
+                    if part["part"] == 0:
+                        self.earlier.append((f"📎 {safe_filename(part['name'])} ({_human_size(part['size'])})",
+                                             msg.get("timestamp")))
+                    continue
+                newly_seen[key] = str(msg.get("expires_at") or "")
+                self._receive_part(sender, part, msg.get("timestamp"))
+                continue
             if is_name_announcement(text, claimed):
                 if key not in self.shown_before:
                     newly_seen[key] = str(msg.get("expires_at") or "")
@@ -1445,14 +1612,85 @@ class _ChatSession:
             return
         _remember_announced_name(self.contact_pubkey_b64, me)
 
+    def _erase_echo(self, typed: str) -> None:
+        """Replace the line the terminal echoed (call with self.lock held)."""
+        if self.erase_echo:
+            cols = max(banner.terminal_size().columns, 20)
+            # cursor-up (A) stops at the scroll region's top, so it can never reach the header
+            sys.stdout.write(f"\x1b[{-(-max(len(typed), 1) // cols)}A\r\x1b[J")
+
+    def send_file(self, raw_path: str, typed: str = "") -> None:
+        """Send a file of up to 1 MB in parts, waiting when the relay says
+        "too fast"; refusals are shown, never raised."""
+        if self.anim:
+            with self.lock:
+                self._erase_echo(typed)
+        path_text = raw_path.strip().strip('"').strip("'").strip()
+        if not path_text:
+            self.say(f"  {DIM}Type /file and the file's path, or drag the file into this window.{RESET}")
+            return
+        path = Path(path_text).expanduser()
+        shown = _safe_display(path.name)
+        try:
+            if not path.exists():
+                raise ValueError(f"No file at {path_text}.")
+            if path.is_dir():
+                raise ValueError(f"{path_text} is a folder, not a file.")
+            if path.stat().st_size > MAX_FILE_BYTES:
+                raise ValueError(_too_large(path.name, path.stat().st_size))
+            data = path.read_bytes()
+            payloads = build_file_payloads(self.private_key, self.address, data, path.name, sender_name=self.me)
+        except OSError as exc:
+            self.say(f"  {RED}✗ Cannot read {_safe_display(path_text)}: {_safe_display(exc.strerror or exc)}{RESET}")
+            return
+        except ValueError as exc:
+            self.say(f"  {RED}✗ {_safe_display(exc)}{RESET}")
+            return
+        total = len(payloads)
+        for number, payload in enumerate(payloads, 1):
+            refused = 0
+            while True:
+                try:
+                    _http_post(f"{self.relay_url}/publish", payload)
+                    break
+                except ConnectionError as exc:
+                    reason = str(exc)
+                    if "HTTP 429" in reason and "quota" in reason:
+                        self.say(f"  {RED}✗ {shown} not sent: the relay's daily limit for this contact is reached.{RESET}")
+                        return
+                    if "HTTP 429" not in reason:
+                        self.say(f"  {RED}✗ {shown} not sent: {_safe_display(exc)}{RESET}")
+                        return
+                    refused += 1
+                    if refused >= _FILE_RETRIES:
+                        self.say(f"  {RED}✗ {shown} not sent: the relay kept refusing (too many messages); "
+                                 f"try again in a minute.{RESET}")
+                        return
+                    time.sleep(_FILE_RETRY_SECONDS)
+            if self.anim and total > 1:
+                with self.lock:
+                    sys.stdout.write(f"\r\x1b[2K  {DIM}sending {shown} {number}/{total}{RESET}")
+                    sys.stdout.flush()
+        if self.anim and total > 1:
+            with self.lock:
+                sys.stdout.write("\r\x1b[2K")
+        self._mine(f"📎 {shown} ({_human_size(len(data))}) sent")
+
+    def _receive_part(self, sender: str, part: dict, ts) -> None:
+        status, path = _store_file_part(sender, part)
+        who = _safe_display(self.peer or self.name)
+        if status == "saved":
+            self._incoming(who, f"📎 {_safe_display(path.name)} ({_human_size(part['size'])}) saved to "
+                                f"{_safe_display(str(path))}", ts)
+        elif status == "damaged":
+            self.say(f"  {RED}✗ {_safe_display(safe_filename(part['name']))} from {who} was damaged on the way "
+                     f"and was not saved.{RESET}")
+
     def send(self, text: str) -> None:
         spinner = None
         if self.anim:
             with self.lock:
-                if self.erase_echo:  # replace the line the terminal echoed with the bubble
-                    cols = max(banner.terminal_size().columns, 20)
-                    # cursor-up (A) stops at the scroll region's top, so it can never reach the header
-                    sys.stdout.write(f"\x1b[{-(-max(len(text), 1) // cols)}A\r\x1b[J")
+                self._erase_echo(text)
                 spinner = banner.Spinner(sys.stdout, "sending…", lock=self.lock, min_seconds=0.2)
             self.spinner = spinner.start()
         try:
@@ -1506,7 +1744,7 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
         session.on_peer_name = lambda chosen: setattr(header, "title", f"Chat with {_safe_display(chosen)}")
     else:
         print(f"{BOLD}{CYAN}  AetherNode — Chat with {shown}{RESET}")
-        print(f"  {DIM}Type a message and press Enter. Empty line: refresh. /history: earlier. /q: quit.{RESET}")
+        print(f"  {DIM}Type a message and press Enter. Empty line: refresh. /history: earlier. /file <path>: send a file. /q: quit.{RESET}")
         print(f"  {'─' * 50}")
     if session.refresh():
         session.announce_name()  # after the messages, and never a second wait when the relay is down
@@ -1530,6 +1768,10 @@ def cmd_chat(private_key, name: str, relay=None, *, input_fn=input, poll_seconds
                 break
             if line == "/history":
                 session.history()
+                continue
+            if line == "/file" or line.startswith("/file "):
+                session.send_file(line[5:], typed=line)
+                session.refresh()
                 continue
             if line:
                 session.send(line)
