@@ -29,15 +29,15 @@ There is no account and no phone number: your identity is a key pair kept on you
 ```bash
 pip install -r requirements.txt
 
-# Terminal 1 — start the relay (Linux/macOS/WSL; requires Tor's torrc already
-# pointing a HiddenServicePort at this socket — see Deployment)
+# Terminal 1: start the relay (Linux/macOS/WSL; requires Tor's torrc already
+# pointing a HiddenServicePort at this socket; see Deployment)
 python relay.py --socket-path ./aether-relay.sock
 
-# Terminal 2 — Alice registers her identity
+# Terminal 2: Alice registers her identity
 python client.py register
 # → copy the address shown (aether1:...)
 
-# Terminal 3 — Bob registers (different identity dir for local testing)
+# Terminal 3: Bob registers (different identity dir for local testing)
 AETHER_HOME=~/.aether_bob python client.py register
 # → copy Bob's address (in real use, exchanged in person, e.g. as a QR code)
 
@@ -63,7 +63,9 @@ python packaging/build_windows.py --relay http://<56charbase32>.onion
 
 ### Offline bitcoin (signet test coins only, not money yet)
 
-`wallet.py` signs bitcoin payments offline as an `aetherpay1:` text that can travel by SMS or on paper. It works on signet, Bitcoin's test network, only. A checked payment is a **signed promise, not money**, until the Bitcoin network confirms it.
+When the Internet is cut, people still need to pay each other. `wallet.py` is the first step toward that: it keeps a bitcoin wallet made from 12 words, signs a payment with no connection at all, and turns it into a short `aetherpay1:` text that can travel by SMS, Bluetooth, USB or on paper. The person being paid runs `check` on that text: every signature is verified against the coins it spends, and the amount and the fee are shown.
+
+It runs on signet, Bitcoin's test network, whose coins have no value, and nothing in it can switch to the real network. A checked payment is a **signed promise, not money**, until someone with a connection hands it to the Bitcoin network and it is confirmed, and `check` says so every time. Next come syncing coins and broadcasting over Tor, sending payments by SMS or QR code, and paying from the Windows app.
 
 ```bash
 python wallet.py create            # shows your 12 words once: write them on paper
