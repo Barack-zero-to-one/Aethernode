@@ -379,6 +379,43 @@ try:
         tracemalloc.stop()
     left = threads_back_to(base_threads)
     check(f"after the simulation, threads are back to the start ({left} vs {base_threads})", left == base_threads)
+
+    # ─── 9. A 1 MB image through the host relay, real rate limits ───────────
+    print("\n[9] A 1 MB image from one person to another through the host relay")
+    tracemalloc.start()
+    files = host.start_relay(str(work / "files.db"))
+    try:
+        route_onion_to(files.port)
+        sender, receiver = identity(), identity()
+        homes = {"sender": work / "sender", "receiver": work / "receiver"}
+        for home in homes.values():
+            home.mkdir()
+        image = work / "photo.jpg"
+        image_bytes = os.urandom(client.MAX_FILE_BYTES)
+        image.write_bytes(image_bytes)
+        client._KEY_DIR = homes["sender"]
+        out = io.StringIO()
+        started = time.monotonic()
+        with contextlib.redirect_stdout(out):
+            client._ChatSession(sender, ONION, "ami", client.my_address(receiver)).send_file(str(image))
+        took = time.monotonic() - started
+        client._KEY_DIR = homes["receiver"]
+        os.environ["AETHER_DOWNLOADS"] = str(work / "Downloads")
+        with contextlib.redirect_stdout(io.StringIO()):
+            client._ChatSession(receiver, ONION, "ami", client.my_address(sender)).refresh()
+        _, peak = tracemalloc.get_traced_memory()
+        saved = work / "Downloads" / "photo.jpg"
+        print(f"        sent in {took:.0f} s with the relay's real limit of 10 messages a minute per sender, "
+              f"peak Python memory {peak / 1e6:.1f} MB")
+        check(f"the sender is told it was sent ({out.getvalue().strip()[-60:]})", "📎 photo.jpg (1024 KB) sent" in out.getvalue())
+        check("the receiver gets the same 1 MB, byte for byte", saved.exists() and saved.read_bytes() == image_bytes)
+        check("the relay's rate limit slowed the parts down instead of losing any",
+              took >= 60 and len(list((work / "Downloads").iterdir())) == 1)
+        check(f"peak Python memory stays under 40 MB ({peak / 1e6:.1f} MB)", peak < 40e6)
+    finally:
+        files.stop()
+        tracemalloc.stop()
+        os.environ.pop("AETHER_DOWNLOADS", None)
 finally:
     client._KEY_DIR = original_key_dir
     client._get_opener = original_opener

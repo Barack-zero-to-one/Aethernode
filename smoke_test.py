@@ -2863,6 +2863,212 @@ def main() -> int:
         for home in homes.values():
             shutil.rmtree(home, ignore_errors=True)
 
+    # ─── 27. Images and files in the chat ───────────────────────────────────
+    # A file travels as ordinary encrypted, signed messages of one padding
+    # size, so the relay sees neither a file nor its name. Up to 1 MB.
+    print("\n[27] Images and files in the chat")
+    homes = {who: Path(tempfile_mod.mkdtemp(prefix=f"aether-files-{who}-")) for who in ("alice", "bob", "carol")}
+    original_key_dir = client._KEY_DIR
+    original_downloads = os.environ.get("AETHER_DOWNLOADS")
+    original_retry = getattr(client, "_FILE_RETRY_SECONDS", None)
+    keys = {"alice": sender_priv, "bob": recipient_priv, "carol": attacker_priv}
+    pub = {who: client.pubkey_to_b64(k.public_key()) for who, k in keys.items()}
+    store, refusals = [], []
+
+    def file_post(url, body):
+        if url.endswith("/publish"):
+            if refusals:
+                raise ConnectionError(refusals.pop(0))
+            store.append(body)
+            return {"status": "ok", "id": len(store)}
+        if url.endswith("/fetch"):
+            wanted = set(body["ids"])
+            return {"messages": [m for m in store if m.get("recipient_id") in wanted]}
+        raise AssertionError(url)
+
+    def file_get(url):
+        return {"max_ttl_seconds": default_max_ttl}
+
+    def as_user(who):
+        client._KEY_DIR = homes[who]
+        os.environ["AETHER_DOWNLOADS"] = str(homes[who] / "Downloads")
+
+    def chat_as(who, contact, *steps):
+        as_user(who)
+        it = iter(steps + ("/q",))
+        fn = functools.partial(client.cmd_chat, input_fn=lambda prompt="": next(it), poll_seconds=3600)
+        code, out, error = run_cli(fn, keys[who], contact, None, http_get=file_get, http_post=file_post)
+        as_user(who)
+        return out, error
+
+    def downloads(who):
+        folder = homes[who] / "Downloads"
+        return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+    def sent_by(who):
+        return [m for m in store if m.get("sender_pubkey") == pub[who]]
+
+    try:
+        if not hasattr(client, "build_file_payloads"):
+            check("client.build_file_payloads exists (files in the chat)", False)
+            raise RuntimeError("skip")
+        client._FILE_RETRY_SECONDS = 0
+        for who, contact in (("alice", "bob"), ("bob", "alice"), ("carol", "alice")):
+            as_user(who)
+            other = {"bob": recipient_priv, "alice": sender_priv}[contact]
+            run_cli(client.cmd_add, keys[who], contact, client.my_address(other), False)
+            run_cli(client.cmd_set_relay, fake_onion)
+            (homes[who] / "config.json").write_text(json.dumps(
+                {**json.loads((homes[who] / "config.json").read_text(encoding="utf-8")),
+                 "name": {"alice": "Barack", "bob": "Abdel", "carol": "Zed"}[who]}), encoding="utf-8")
+        src = homes["alice"] / "mes photos"
+        src.mkdir()
+        photo = src / "photo de Garoua.jpg"
+        photo_bytes = os.urandom(client.MAX_FILE_BYTES)
+        photo.write_bytes(photo_bytes)
+
+        # ── nominal: exactly 1 MB, dropped into the window (quoted path) ──
+        chat_as("alice", "bob")  # her name announcement goes out on opening
+        already = len(sent_by("alice"))
+        out, error = chat_as("alice", "bob", f'/file "{photo}"')
+        parts = sent_by("alice")[already:]
+        expected_parts = -(-client.MAX_FILE_BYTES // client.FILE_CHUNK_BYTES)
+        check(f"a 1 MB file leaves as {expected_parts} messages ({len(parts)}, {error})",
+              error is None and len(parts) == expected_parts)
+        check("every part has the same size on the relay, so it cannot tell a file from a message",
+              len({len(m["ciphertext"]) for m in parts}) == 1)
+        check("the relay never sees the file name", all("Garoua" not in json.dumps(m) for m in parts))
+        check("the sender sees it was sent", "📎 photo de Garoua.jpg (1024 KB) sent" in out)
+        out, error = chat_as("bob", "alice")
+        saved = homes["bob"] / "Downloads" / "photo de Garoua.jpg"
+        check(f"the contact gets it in Downloads/AetherNode, identical byte for byte ({error})",
+              saved.exists() and saved.read_bytes() == photo_bytes)
+        check("the chat says where it was saved", f"📎 photo de Garoua.jpg (1024 KB) saved to {saved}" in out)
+        check("no part is left waiting once the file is complete",
+              not any((homes["bob"] / "incoming").rglob("*.part")))
+        out, error = chat_as("bob", "alice", "/history")
+        check("reopening the chat does not save it twice", downloads("bob") == ["photo de Garoua.jpg"])
+        check("/history shows the file", "📎 photo de Garoua.jpg" in out)
+
+        # ── parts out of order, over two refreshes ──
+        as_user("alice")
+        data = os.urandom(client.FILE_CHUNK_BYTES * 2 + 10)
+        payloads = client.build_file_payloads(sender_priv, client.my_address(recipient_priv), data, "notes.pdf", "Barack")
+        store.extend(reversed(payloads[1:]))
+        out, error = chat_as("bob", "alice")
+        check("an incomplete file is not saved and shows nothing yet",
+              "notes.pdf" not in downloads("bob") and "notes.pdf" not in out)
+        store.append(payloads[0])
+        out, error = chat_as("bob", "alice")
+        check("once the missing part arrives, the file is saved whole",
+              (homes["bob"] / "Downloads" / "notes.pdf").read_bytes() == data)
+
+        as_user("bob")
+        code, out, error = run_cli(client.cmd_fetch, recipient_priv, fake_onion, http_get=file_get, http_post=file_post)
+        check(f"fetch shows a file part as such, never as a name ({error})",
+              "📎 File notes.pdf, part 1 of 3 (open the chat to save it)" in out and "~ Name: Barack" not in out.split("notes.pdf")[0][-200:])
+
+        # ── refusals, with their exact messages ──
+        before = len(store)
+        big = src / "video.mp4"
+        big.write_bytes(b"\0" * (client.MAX_FILE_BYTES + 1))
+        out, _ = chat_as("alice", "bob", f"/file {big}")
+        check("a file over 1 MB is refused", "video.mp4 is too large: 1025 KB, the limit is 1024 KB." in out)
+        out, _ = chat_as("alice", "bob", f"/file {src / 'absent.png'}")
+        check("a missing file is refused", f"No file at {src / 'absent.png'}." in out)
+        out, _ = chat_as("alice", "bob", f"/file {src}")
+        check("a folder is refused", f"{src} is a folder, not a file." in out)
+        (src / "vide.txt").write_bytes(b"")
+        out, _ = chat_as("alice", "bob", f"/file {src / 'vide.txt'}")
+        check("an empty file is refused", "vide.txt is empty." in out)
+        check("nothing at all was sent for any refused file", len(store) == before)
+
+        # ── a sender whose data does not match the fingerprint it announced ──
+        as_user("alice")
+        good = client.build_file_payloads(sender_priv, client.my_address(recipient_priv), b"A" * 50000, "contrat.txt", "Barack")
+        envelope = json.loads(client.decrypt_message(good[1], recipient_priv))
+        envelope["file"]["data"] = base64.b64encode(b"B" * 5000).decode()
+        bob_der, bob_secret = client.parse_address(client.my_address(recipient_priv))
+        enc = client.encrypt_message(json.dumps(envelope), recipient_priv.public_key())
+        lying = client._signed_payload(sender_priv, bob_der, bob_secret, enc, 3600)
+        store.extend([good[0], lying])
+        out, _ = chat_as("bob", "alice")
+        check("a file whose content does not match its fingerprint is not saved",
+              "contrat.txt" not in downloads("bob") and "contrat.txt from Barack was damaged on the way and was not saved." in out)
+
+        # ── file names ──
+        cases = {"../../x": "x", "CON.txt": "_CON.txt", "a\x07b.jpg": "ab.jpg", "": "file",
+                 "C:\\Windows\\evil.exe": "evil.exe.blocked", "run.BAT": "run.BAT.blocked", " .hidden. ": "hidden"}
+        for raw, want in cases.items():
+            got = client.safe_filename(raw)
+            check(f"file name {raw!r} is saved as {want!r} ({got!r})", got == want)
+        long_name = client.safe_filename("x" * 300 + ".jpg")
+        check("a very long name is cut but keeps its extension", len(long_name) <= 100 and long_name.endswith(".jpg"))
+        tool = src / "outil.exe"
+        tool.write_bytes(b"MZ" + b"\0" * 100)
+        doc = src / "doc.txt"
+        doc.write_bytes(b"un")
+        chat_as("alice", "bob", f"/file {tool}", f"/file {doc}")
+        doc.write_bytes(b"deux")
+        chat_as("alice", "bob", f"/file {doc}")
+        chat_as("bob", "alice")
+        got = downloads("bob")
+        check(f"a received program cannot be run by a double-click ({got})",
+              "outil.exe.blocked" in got and "outil.exe" not in got)
+        check("a name already taken is never overwritten",
+              (homes["bob"] / "Downloads" / "doc.txt").read_bytes() == b"un"
+              and (homes["bob"] / "Downloads" / "doc (2).txt").read_bytes() == b"deux")
+
+        # ── the relay says "too fast" ──
+        small = src / "carte.png"
+        small.write_bytes(os.urandom(100))
+        before = len(store)
+        refusals.extend(['HTTP 429: {"error": "rate limit exceeded"}'] * 2)
+        out, _ = chat_as("alice", "bob", f"/file {small}")
+        check("after two 'too fast' answers the part is sent again and goes through",
+              len(store) == before + 1 and "📎 carte.png (100 B) sent" in out)
+        refusals.extend(['HTTP 429: {"error": "rate limit exceeded"}'] * 5)
+        out, _ = chat_as("alice", "bob", f"/file {small}")
+        check("after five 'too fast' answers in a row it stops with a clear message",
+              len(store) == before + 1 and "carte.png not sent: the relay kept refusing (too many messages); try again in a minute." in out)
+        refusals.clear()
+        refusals.append('HTTP 429: {"error": "recipient storage quota exceeded"}')
+        out, _ = chat_as("alice", "bob", f"/file {small}")
+        check("a full inbox on the relay stops at once with its own message",
+              "carte.png not sent: the relay's daily limit for this contact is reached." in out and not refusals)
+
+        # ── older clients, strangers, and the waiting room ──
+        plain = client.decrypt_message(payloads[0], recipient_priv)
+        text, claimed = client.unwrap_text(plain)
+        check("an older client sees a file part as a silent name announcement",
+              client.is_name_announcement(text, claimed))
+        carol_file = src / "piege.jpg"
+        carol_file.write_bytes(b"x" * 10)
+        as_user("carol")
+        store.extend(client.build_file_payloads(attacker_priv, client.my_address(sender_priv), b"x" * 10, "piege.jpg", "Zed"))
+        out, _ = chat_as("alice", "bob")
+        check("a file from someone who is not this chat's contact is never saved", downloads("alice") == [])
+        as_user("alice")
+        for i in range(5):
+            p = client.build_file_payloads(sender_priv, client.my_address(recipient_priv),
+                                           os.urandom(client.FILE_CHUNK_BYTES + 1), f"part{i}.bin", "Barack")
+            store.append(p[0])
+        chat_as("bob", "alice")
+        waiting = [d for d in (homes["bob"] / "incoming").rglob("*") if d.is_dir() and any(d.glob("*.part"))]
+        check(f"at most 3 unfinished files wait per contact ({len(waiting)})", len(waiting) == 3)
+    except RuntimeError:
+        pass
+    finally:
+        client._KEY_DIR = original_key_dir
+        if original_downloads is None:
+            os.environ.pop("AETHER_DOWNLOADS", None)
+        else:
+            os.environ["AETHER_DOWNLOADS"] = original_downloads
+        if original_retry is not None:
+            client._FILE_RETRY_SECONDS = original_retry
+        for home in homes.values():
+            shutil.rmtree(home, ignore_errors=True)
+
     # ─── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     if FAILURES:
