@@ -578,7 +578,7 @@ class StickyHeader:
         panel[3] = f"{BOLD}{self.title}{RESET}"
         panel[4] = f"{GREENS[2]}{CREDIT_TOP} {GREEN}BARACK OS{RESET}"
         panel[6] = _bitcoin_lines(self.width, k, True, self.unicode_ok)[0]
-        panel[8] = f"{GREY}Enter: send.  Empty line: refresh.  /history: earlier.  /q: quit.{RESET}"
+        panel[8] = f"{GREY}Enter: send.  Empty: refresh.  /history.  /file <path>.  /q: quit.{RESET}"
         panel[9] = f"{GREY}{CHAT_LINE}{RESET}"
         lines.extend(f"{c}   {p}" for c, p in zip(coin, panel))
         lines.append(f"{GREY}{self.rule}{RESET}")
