@@ -76,22 +76,43 @@ def write_host_shortcut(dist: Path) -> Path:
     return path
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Build the one-file Windows AetherNode.exe")
-    parser.add_argument("--relay", required=True, help="The relay's address: http://<56 characters>.onion")
-    args = parser.parse_args()
+    parser.add_argument("--relay", default=None,
+                        help="The relay's address, http://<56 characters>.onion, written into the exe for "
+                             "first runs. Left out for the published update, which keeps each user's saved relay.")
+    parser.add_argument("--version", type=int, default=0,
+                        help="Build number; automatic updates only install a higher one (default: 0)")
+    return parser
+
+
+def write_version(bundle: Path, version: int) -> Path:
+    path = Path(bundle) / "version.txt"
+    path.write_text(f"{int(version)}\n", encoding="ascii")
+    return path
+
+
+def main() -> int:
+    args = build_parser().parse_args()
 
     import client  # only for the same relay check the app uses
-    try:
-        relay = client.normalize_relay_url(args.relay)
-    except ValueError as exc:
-        sys.exit(f"Invalid relay: {exc}")
+    relay = None
+    if args.relay is not None:
+        try:
+            relay = client.normalize_relay_url(args.relay)
+        except ValueError as exc:
+            sys.exit(f"Invalid relay: {exc}")
 
     build = ROOT / "build" / "windows"
     dist = ROOT / "dist"
     bundle = build / "bundle"
     extract_tor(fetch_tor(build / "cache"), bundle)
-    (bundle / "relay.txt").write_text(relay + "\n", encoding="utf-8")
+    relay_file = bundle / "relay.txt"
+    if relay:
+        relay_file.write_text(relay + "\n", encoding="utf-8")
+    else:
+        relay_file.unlink(missing_ok=True)
+    write_version(bundle, args.version)
 
     sep = os.pathsep
     subprocess.run([
@@ -101,14 +122,16 @@ def main() -> int:
         "--add-data", f"{bundle / 'tor' / 'tor.exe'}{sep}tor",
         "--add-data", f"{bundle / 'data' / 'geoip'}{sep}data",
         "--add-data", f"{bundle / 'data' / 'geoip6'}{sep}data",
-        "--add-data", f"{bundle / 'relay.txt'}{sep}.",
+        *(["--add-data", f"{relay_file}{sep}."] if relay else []),
+        "--add-data", f"{bundle / 'version.txt'}{sep}.",
         str(ROOT / "launcher.py"),
     ], check=True, cwd=ROOT)
 
     exe = dist / "AetherNode.exe"
     with zipfile.ZipFile(dist / "AetherNode.zip", "w", zipfile.ZIP_DEFLATED) as zf:
         zf.write(exe, "AetherNode.exe")
-    print(f"\nBuilt {exe} ({exe.stat().st_size // (1024 * 1024)} MB) for relay {relay}")
+    print(f"\nBuilt {exe} ({exe.stat().st_size // (1024 * 1024)} MB), version {args.version}, "
+          f"for relay {relay or 'none (keeps the relay saved in each profile)'}")
     print(f"Zip   {dist / 'AetherNode.zip'}")
     print(f"Host  {write_host_shortcut(dist)}  (for you only, not in the zip)")
     print(f"SHA-256 of AetherNode.exe: {sha256(exe.read_bytes())}")

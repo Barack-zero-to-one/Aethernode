@@ -42,7 +42,8 @@ jobs:
         run: >-
           python -m py_compile
           relay.py gossip.py client.py protocol.py ratelimit.py banner.py launcher.py wallet.py test_wallet.py host.py test_host.py
-          packaging/build_windows.py
+          updater.py test_updater.py
+          packaging/build_windows.py packaging/sign_update.py
           simulate_partition.py stress_test_quota.py stress_test_quota_multiday.py
           smoke_test.py test_quota_lockout.py
 
@@ -57,6 +58,9 @@ jobs:
 
       - name: Host mode test (relay on 127.0.0.1, fake Tor, load simulation)
         run: python test_host.py
+
+      - name: Automatic update test (signed manifest, Tor only, self-test, way back)
+        run: python test_updater.py
 
   windows-exe:
     name: One-file Windows build (AetherNode.exe, Tor inside)
@@ -126,3 +130,42 @@ jobs:
           # real bug -- both must be scaled down together.
           AETHERNODE_AMPLIFICATION_MESSAGES_PER_DAY: ${{ env.FULL_SCALE == 'true' && '250' || '60' }}
           AETHERNODE_AMPLIFICATION_QUOTA_MAX_MESSAGES: ${{ env.FULL_SCALE == 'true' && '200' || '40' }}
+
+  release:
+    name: Publish the signed Windows update
+    # Only a merge into main publishes; pull requests never do.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [smoke, windows-exe, integration]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-build.txt
+
+      - name: Build AetherNode.exe without a relay (each user keeps theirs)
+        run: python packaging/build_windows.py --version ${{ github.run_number }}
+
+      - name: Self-test the exe (embedded Tor starts, network off)
+        run: dist\AetherNode.exe --self-test
+
+      - name: Sign the update manifest
+        env:
+          AETHER_UPDATE_KEY: ${{ secrets.AETHER_UPDATE_KEY }}
+        run: python packaging/sign_update.py dist/AetherNode.exe --version ${{ github.run_number }}
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "v${{ github.run_number }}" dist/AetherNode.exe dist/update.json
+          --title "AetherNode ${{ github.run_number }}"
+          --notes "Signed automatic update for AetherNode.exe, built from ${{ github.sha }}. Installed copies download it through Tor and install it at their next start. This exe carries no relay address: ask the person who hosts your relay for a first copy."
