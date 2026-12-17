@@ -20,6 +20,7 @@ from pathlib import Path
 
 import banner
 import client
+import updater
 
 BOOTSTRAP_TIMEOUT_SECONDS = 180
 _BOOTSTRAP_RE = re.compile(r"Bootstrapped (\d+)%")
@@ -205,9 +206,11 @@ def run_host(make_tor=None, stop=None) -> int:
     try:
         hosted = host.start_relay(str(relay_dir / "relay.db"))
         hs_dir = relay_dir / "hs"
-        tor = make_tor(tor_args(tor_executable(), free_port(), data_dir("tor-host"),
+        socks_port = free_port()
+        tor = make_tor(tor_args(tor_executable(), socks_port, data_dir("tor-host"),
                                 hidden_service=(hs_dir, hosted.port)))
         tor.start()
+        start_update_check(socks_port)
         url = wait_for_onion(hs_dir)
         print(f"\n  {client.GREEN}✓ Relais en ligne : {url}{client.RESET}")
         print("\n  Pour fabriquer le fichier de ton ami, avec cette adresse :")
@@ -242,6 +245,42 @@ def _host_main() -> int:
 
 
 # ─── First run and chat ──────────────────────────────────────────────────────
+
+def restart_if_updated(argv, on_start=None, call=None):
+    """Install a pending signed update and run the new exe in this same
+    window; returns its exit code, or None when there was nothing to install.
+    A failure here never stops the app from starting."""
+    on_start = on_start or updater.on_start
+    call = call or (lambda args, env: subprocess.call(args, env=env))
+    try:
+        version = on_start()
+    except Exception:
+        return None
+    if not version:
+        return None
+    print(f"\n  {client.GREEN}✓ Updated to version {version}.{client.RESET}", flush=True)
+    env = dict(os.environ, AETHER_UPDATED=str(version))
+    return call([sys.executable, *argv], env)
+
+
+def start_update_check(socks_port: int, check=None) -> threading.Thread:
+    """Look for a signed update through Tor, in the background."""
+    thread = threading.Thread(target=check or updater.check_in_background, args=(socks_port,),
+                              daemon=True, name="aether-update-check")
+    thread.start()
+    return thread
+
+
+def require_relay(url) -> bool:
+    """Save the baked-in relay unless one is set; False, with what to do, if
+    there is no relay at all (an update never carries one)."""
+    ensure_relay(url)
+    if client._saved_relay() is not None:
+        return True
+    print(f"\n  {client.RED}✗ This copy of AetherNode has no relay address.{client.RESET}"
+          f"\n  Ask the person who gave it to you for the file they built for their relay.")
+    return False
+
 
 def ensure_relay(url) -> None:
     """Save the baked-in relay, unless one is already set."""
@@ -385,6 +424,9 @@ def main(argv=None) -> int:
     banner.enable_ansi(sys.stdout)
     if "--self-test" in argv:
         return self_test()
+    restarted = restart_if_updated(argv)
+    if restarted is not None:
+        return restarted
     if "--host" in argv:
         return _host_main()
     tor = None
@@ -394,7 +436,10 @@ def main(argv=None) -> int:
         tor = TorProcess(tor_args(tor_executable(), port, data_dir()))
         tor.start()
         client.SOCKS_HOST, client.SOCKS_PORT = "127.0.0.1", port
-        ensure_relay(baked_relay())
+        start_update_check(port)
+        if not require_relay(baked_relay()):
+            _pause()
+            return 1
         private_key = client.load_or_generate_identity()
         run(private_key)
         return 0

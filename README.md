@@ -138,6 +138,14 @@ The relay is sized for a personal computer. It listens on 127.0.0.1 only, on a p
 
 The trade-offs are plain. Nobody can send or receive while the PC is off or the host window is closed. And where `relay.py` uses a Unix socket that file permissions can restrict, a local TCP port can be reached by any program on the same PC; such a program still only sees encrypted, signed messages.
 
+### Automatic updates
+
+Nobody should have to replace `AetherNode.exe` by hand. Every merge into `main` makes the CI build the exe, run its self-test and publish it as a GitHub Release together with `update.json`, a manifest holding the version, size, SHA-256 and download URL, signed with the project's Ed25519 key. The published exe carries no relay address, so no relay is ever made public; an updated copy keeps the relay saved in its profile.
+
+Once Tor is ready, an installed copy reads that manifest in the background through its own Tor, so GitHub never sees the user's IP address. It believes the manifest only if the signature checks against the public key built into `updater.py`, the version is newer, the download URL belongs to this repository's releases and the size is under 60 MB; redirects are followed only to GitHub's file servers, over HTTPS. The new exe is then downloaded through Tor and kept in `%LOCALAPPDATA%\AetherNode\update` once its size and SHA-256 match. At the next start, before anything else, the pending exe is checked again and must pass its own `--self-test`; only then does it take the running exe's place, and the app restarts on it in the same window. If any step fails, the old exe stays and the pending file is deleted. Copies built before this feature must be replaced by hand one last time.
+
+Trust rests on the signing key, held as the `AETHER_UPDATE_KEY` secret of this repository: whoever controls the repository can publish an update, so the maintainer's GitHub account must use two-factor authentication. The CI refuses to publish when that key does not match the public key built into the app, which would otherwise leave every installed copy unable to update.
+
 ### Offline bitcoin (signet test coins only, not money yet)
 
 `wallet.py` is the first step toward paying in bitcoin when the Internet is down, and it works on **signet only**, Bitcoin's test network whose coins have no value; nothing in it can be switched to the real network. It creates or restores a wallet from 12 words (BIP84 native segwit), gives receive addresses, and signs a payment offline from the last snapshot of your coins, as an `aetherpay1:` text (base32 with a checksum) that can travel by SMS, Bluetooth, USB or on paper. The recipient runs `check` on it: every signature is verified against the coins it spends, and the amount for them and the fee are shown. The coins a payment spends are kept aside so they are never promised twice.
